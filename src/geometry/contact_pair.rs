@@ -57,6 +57,11 @@ pub struct ContactData {
     /// Optional per-contact friction override, populated by contact hooks.
     #[cfg_attr(feature = "serde-serialize", serde(default))]
     pub friction_override: Option<Real>,
+    /// Optional per-contact maximum cumulative normal impulse for this simulation step,
+    /// populated by contact hooks (`ModifiableManifold::contact_max_normal_impulses`).
+    /// Used by destructible/breakable walls to transmit exact yield impulse before giving way.
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub max_normal_impulse: Option<Real>,
     /// The impulse, along the contact normal, applied by this contact to the first collider's rigid-body.
     ///
     /// The impulse applied to the second collider's rigid-body is given by `-impulse`.
@@ -95,6 +100,7 @@ impl Default for ContactData {
     fn default() -> Self {
         Self {
             friction_override: None,
+            max_normal_impulse: None,
             impulse: 0.0,
             tangent_impulse: na::zero(),
             warmstart_impulse: 0.0,

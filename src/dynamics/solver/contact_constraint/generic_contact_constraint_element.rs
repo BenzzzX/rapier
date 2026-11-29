@@ -411,7 +411,8 @@ impl ContactConstraintNormalPart<Real> {
             solver_vels,
         ) + self.rhs;
 
-        let new_impulse = cfm_factor * (self.impulse - self.r * dvel).max(0.0);
+        let rem = (self.max_impulse - self.impulse_accumulator).max(0.0);
+        let new_impulse = (cfm_factor * (self.impulse - self.r * dvel).max(0.0)).min(rem);
         let dlambda = new_impulse - self.impulse;
         self.impulse = new_impulse;
 

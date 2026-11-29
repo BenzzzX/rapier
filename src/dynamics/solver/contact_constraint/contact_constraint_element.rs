@@ -1,5 +1,5 @@
 use crate::dynamics::solver::SolverVel;
-use crate::math::{DIM, TangentImpulse};
+use crate::math::{DIM, Real, TangentImpulse};
 #[cfg(feature = "dim3")]
 use crate::utils::{AngularInertiaOps, CrossProduct};
 use crate::utils::{ComponentMul, DotProduct, ScalarType};
@@ -189,6 +189,8 @@ pub(crate) struct ContactConstraintNormalPart<N: ScalarType> {
     /// Per-point softness (see `ContactConstraintNormalPartSlim::cfm_factor`):
     /// separated (speculative) points are solved rigidly.
     pub cfm_factor: N,
+    /// Per-point maximum cumulative normal impulse for this step (`Real::MAX` = unbounded).
+    pub max_impulse: N,
     // For coupled constraint pairs, even constraints store the
     // diagonal of the projected mass matrix. Odd constraints
     // store the off-diagonal element of the projected mass matrix,
@@ -210,6 +212,7 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
             impulse_accumulator: N::zero(),
             r: N::zero(),
             cfm_factor: N::zero(),
+            max_impulse: N::splat(Real::MAX),
             #[cfg(feature = "block-solver")]
             r_mat_elts: [N::zero(); 2],
         }
@@ -253,7 +256,8 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
             - dir1.gdot(solver_vel2.linear)
             + self.torque_dir2.gdot(solver_vel2.angular)
             + self.rhs;
-        let new_impulse = self.cfm_factor * (self.impulse - self.r * dvel).simd_max(N::zero());
+        let rem = (self.max_impulse - self.impulse_accumulator).simd_max(N::zero());
+        let new_impulse = (self.cfm_factor * (self.impulse - self.r * dvel).simd_max(N::zero())).simd_min(rem);
         let dlambda = new_impulse - self.impulse;
         self.impulse = new_impulse;
 
@@ -285,8 +289,10 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
             - dir1.gdot(solver_vel2.linear)
             + self.torque_dir2.gdot(solver_vel2.angular)
             + seed;
-        let gate = seed.simd_lt(N::zero()) & self.total_impulse().simd_gt(N::zero());
-        let new_impulse = (self.impulse - self.r * dvel).simd_max(N::zero());
+        let rem = (self.max_impulse - self.impulse_accumulator).simd_max(N::zero());
+        let unyielded = self.total_impulse().simd_lt(self.max_impulse * N::splat(0.999));
+        let gate = seed.simd_lt(N::zero()) & self.total_impulse().simd_gt(N::zero()) & unyielded;
+        let new_impulse = (self.impulse - self.r * dvel).simd_max(N::zero()).simd_min(rem);
         let new_impulse = new_impulse.select(gate, self.impulse);
         let dlambda = new_impulse - self.impulse;
         self.impulse = new_impulse;
@@ -299,6 +305,7 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
     }
 
     #[cfg(feature = "block-solver")]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn solve_mlcp_two_constraints(
         dvel: Vector2<N>,
@@ -308,6 +315,31 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
         r_b: N,
         [k12, block_flag]: [N; 2],
         cfm_factor: Vector2<N>,
+    ) -> Vector2<N> {
+        let inf = N::splat(Real::MAX);
+        Self::solve_mlcp_two_constraints_with_rem(
+            dvel,
+            degraded_dvel_a,
+            prev_impulse,
+            r_a,
+            r_b,
+            [k12, block_flag],
+            cfm_factor,
+            Vector2::new(inf, inf),
+        )
+    }
+
+    #[cfg(feature = "block-solver")]
+    #[inline]
+    pub(crate) fn solve_mlcp_two_constraints_with_rem(
+        dvel: Vector2<N>,
+        degraded_dvel_a: N,
+        prev_impulse: Vector2<N>,
+        r_a: N,
+        r_b: N,
+        [k12, block_flag]: [N; 2],
+        cfm_factor: Vector2<N>,
+        rem: Vector2<N>,
     ) -> Vector2<N> {
         let zero = N::zero();
 
@@ -359,10 +391,12 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
         // solve exactly.
         // TODO: measure if using `degraded_dvel_a` instead of `dvel.x` has any performance
         //       impact.
-        let degraded_a = cfm_factor.x * (prev_impulse.x - r_a * degraded_dvel_a).simd_max(zero);
-        let degraded_b = cfm_factor.y
+        let degraded_a = (cfm_factor.x * (prev_impulse.x - r_a * degraded_dvel_a).simd_max(zero))
+            .simd_min(rem.x);
+        let degraded_b = (cfm_factor.y
             * (prev_impulse.y - r_b * (dvel.y + k12 * (degraded_a - prev_impulse.x)))
-                .simd_max(zero);
+                .simd_max(zero))
+        .simd_min(rem.y);
         let degraded = Vector2::new(degraded_a, degraded_b);
         let use_block = block_flag.simd_gt(N::splat(0.5));
         block_result.select(use_block, degraded)
@@ -396,7 +430,9 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
         let degraded_dvel_a = dvel_lin1 + ang_a1 - dvel_lin2 + ang_a2 + constraint_a.rhs;
 
         let prev_impulse = Vector2::new(constraint_a.impulse, constraint_b.impulse);
-        let new_impulse = Self::solve_mlcp_two_constraints(
+        let rem_a = (constraint_a.max_impulse - constraint_a.impulse_accumulator).simd_max(N::zero());
+        let rem_b = (constraint_b.max_impulse - constraint_b.impulse_accumulator).simd_max(N::zero());
+        let new_impulse = Self::solve_mlcp_two_constraints_with_rem(
             Vector2::new(dvel_a, dvel_b),
             degraded_dvel_a,
             prev_impulse,
@@ -404,6 +440,7 @@ impl<N: ScalarType> ContactConstraintNormalPart<N> {
             constraint_b.r,
             constraint_a.r_mat_elts,
             Vector2::new(constraint_a.cfm_factor, constraint_b.cfm_factor),
+            Vector2::new(rem_a, rem_b),
         );
 
         let dlambda = new_impulse - prev_impulse;
@@ -801,6 +838,7 @@ mod test {
             impulse_accumulator: 0.0,
             r,
             cfm_factor,
+            max_impulse: Real::MAX,
             r_mat_elts,
         }
     }

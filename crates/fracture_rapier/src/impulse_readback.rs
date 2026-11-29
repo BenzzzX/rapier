@@ -135,8 +135,8 @@ pub(crate) fn collect_contact_impulse_inputs(
                     }
                     let normal = manifold.data.normal;
                     let normal_sign = match mapping.side {
-                        ContactPairSide::Collider1 => 1.0,
-                        ContactPairSide::Collider2 => -1.0,
+                        ContactPairSide::Collider1 => -1.0,
+                        ContactPairSide::Collider2 => 1.0,
                     };
                     let tangent = Vector::new(-normal.y, normal.x);
                     for (contact_index, contact) in manifold.points.iter().enumerate() {

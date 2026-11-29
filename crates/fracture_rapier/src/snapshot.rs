@@ -745,6 +745,7 @@ fn write_quick_impact_settings(
     writer.f32(settings.softened_friction_scale)?;
     writer.f32(settings.softened_restitution_scale)?;
     writer.u16(settings.suppress_tunnel_window_frames);
+    writer.u8(u8::from(settings.yield_cap_enabled));
     Ok(())
 }
 
@@ -765,6 +766,7 @@ fn read_quick_impact_settings(
         softened_friction_scale: reader.f32("quick_impact.softened_friction_scale")?,
         softened_restitution_scale: reader.f32("quick_impact.softened_restitution_scale")?,
         suppress_tunnel_window_frames: reader.u16("quick_impact.suppress_tunnel_window_frames")?,
+        yield_cap_enabled: read_bool(reader, "quick_impact.yield_cap_enabled")?,
     })
 }
 

@@ -25,7 +25,7 @@ pub use contact_map::{
     ContactPairMapping, ContactPairSide, DestructibleActorContactMetadata, QuickImpactAction,
     QuickImpactEstimate,
 };
-pub use hooks::{ContactMaterialProperties, HookObservation, QuickImpactSettings};
+pub use hooks::{ContactMaterialProperties, FxContactHooks, HookObservation, QuickImpactSettings};
 pub use impulse_readback::{
     ContactImpulseInput, QuickImpactInput, TrackedContactImpulse, TrackedQuickImpact,
 };

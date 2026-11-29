@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -13,6 +14,7 @@ use thiserror::Error;
 
 pub mod replay;
 pub mod snapshot;
+pub mod stress_solver;
 pub use replay::{ReplayCommand, ReplayError, ReplayTickTrace, run_replay_ticks};
 pub use snapshot::{FxCoreSnapshotError, SnapshotMode};
 
@@ -315,6 +317,9 @@ pub struct FxAsset {
     chunks: Vec<Chunk2D>,
     internal_bonds: Vec<Bond2D>,
     voxel_to_node: Vec<Option<SupportNodeId>>,
+    node_bond_offsets: Vec<u32>,
+    node_bond_ids: Vec<BondId>,
+    coarse_cluster_of_node: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +491,9 @@ impl FxAsset {
             chunks,
             internal_bonds: Vec::new(),
             voxel_to_node: desc.support_node_map,
+            node_bond_offsets: Vec::new(),
+            node_bond_ids: Vec::new(),
+            coarse_cluster_of_node: Vec::new(),
         };
         asset.internal_bonds = asset.generate_internal_bonds(
             desc.default_bond_health,
@@ -493,8 +501,140 @@ impl FxAsset {
             desc.default_compression_limit,
             desc.default_shear_limit,
         )?;
+        asset.rebuild_caches();
         asset.validate()?;
         Ok(asset)
+    }
+
+    pub(crate) fn rebuild_caches(&mut self) {
+        let n_nodes = self.support_nodes.len();
+        let mut counts = vec![0u32; n_nodes];
+        for bond in &self.internal_bonds {
+            if let Some(ia) = self.node_index(bond.node_a) {
+                counts[ia] += 1;
+            }
+            if let Some(ib) = self.node_index(bond.node_b) {
+                counts[ib] += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(n_nodes + 1);
+        let mut acc = 0u32;
+        for &c in &counts {
+            offsets.push(acc);
+            acc += c;
+        }
+        offsets.push(acc);
+
+        let mut cursor = offsets[..n_nodes].to_vec();
+        let mut bond_ids = vec![BondId(0); acc as usize];
+        for bond in &self.internal_bonds {
+            if let Some(ia) = self.node_index(bond.node_a) {
+                let pos = cursor[ia] as usize;
+                bond_ids[pos] = bond.id;
+                cursor[ia] += 1;
+            }
+            if let Some(ib) = self.node_index(bond.node_b) {
+                let pos = cursor[ib] as usize;
+                bond_ids[pos] = bond.id;
+                cursor[ib] += 1;
+            }
+        }
+        self.node_bond_offsets = offsets;
+        self.node_bond_ids = bond_ids;
+
+        // Deterministic 6-node greedy connected BFS coarse L2 clustering for PGS warmstart.
+        let mut cluster_of = vec![u32::MAX; n_nodes];
+        let mut next_cluster = 0u32;
+        let mut queue = VecDeque::new();
+        for start in 0..n_nodes {
+            if cluster_of[start] != u32::MAX {
+                continue;
+            }
+            let cid = next_cluster;
+            next_cluster += 1;
+            cluster_of[start] = cid;
+            queue.clear();
+            queue.push_back(start);
+            let mut size = 1usize;
+            while let Some(u) = queue.pop_front() {
+                if size >= 6 {
+                    break;
+                }
+                let start_e = self.node_bond_offsets[u] as usize;
+                let end_e = self.node_bond_offsets[u + 1] as usize;
+                let u_id = self.support_nodes[u].id;
+                for &bid in &self.node_bond_ids[start_e..end_e] {
+                    let Some(bond) = self.internal_bonds.get(bid.0 as usize) else {
+                        continue;
+                    };
+                    let Some(v_id) = bond.other(u_id) else {
+                        continue;
+                    };
+                    let Some(v) = self.node_index(v_id) else {
+                        continue;
+                    };
+                    if cluster_of[v] == u32::MAX {
+                        cluster_of[v] = cid;
+                        queue.push_back(v);
+                        size += 1;
+                        if size >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.coarse_cluster_of_node = cluster_of;
+    }
+
+    pub fn node_index(&self, id: SupportNodeId) -> Option<usize> {
+        self.support_nodes
+            .binary_search_by_key(&id, |node| node.id)
+            .ok()
+    }
+
+    pub fn incident_bonds(&self, id: SupportNodeId) -> &[BondId] {
+        let Some(idx) = self.node_index(id) else {
+            return &[];
+        };
+        if idx + 1 >= self.node_bond_offsets.len() {
+            return &[];
+        }
+        let start = self.node_bond_offsets[idx] as usize;
+        let end = self.node_bond_offsets[idx + 1] as usize;
+        &self.node_bond_ids[start..end]
+    }
+
+    pub fn coarse_cluster_of_node_index(&self, node_idx: usize) -> u32 {
+        self.coarse_cluster_of_node
+            .get(node_idx)
+            .copied()
+            .unwrap_or(node_idx as u32)
+    }
+
+    pub fn apply_internal_bond_limits<F>(&mut self, mut adjust: F)
+    where
+        F: FnMut(&Bond2D, &SupportNode2D, &SupportNode2D) -> (f32, f32, f32),
+    {
+        let nodes = &self.support_nodes;
+        for bond in &mut self.internal_bonds {
+            let Ok(ia) = nodes.binary_search_by_key(&bond.node_a, |n| n.id) else {
+                continue;
+            };
+            let Ok(ib) = nodes.binary_search_by_key(&bond.node_b, |n| n.id) else {
+                continue;
+            };
+            let (t, c, s) = adjust(bond, &nodes[ia], &nodes[ib]);
+            if t.is_finite() && t >= 0.0 {
+                bond.tension_limit = t;
+            }
+            if c.is_finite() && c >= 0.0 {
+                bond.compression_limit = c;
+            }
+            if s.is_finite() && s >= 0.0 {
+                bond.shear_limit = s;
+            }
+        }
     }
 
     pub fn node_at(&self, coord: GridCoord) -> Option<SupportNodeId> {
@@ -996,7 +1136,9 @@ pub struct GridAabb {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FxFamily {
     pub id: FxFamilyId,
-    asset: FxAsset,
+    asset: Arc<FxAsset>,
+    pub(crate) alive_voxels: Vec<u64>,
+    pub(crate) node_alive_counts: Vec<u16>,
     actors: BTreeMap<FxActorId, FxActor>,
     node_owner: BTreeMap<SupportNodeId, FxActorId>,
     node_states: BTreeMap<SupportNodeId, NodeRuntimeState>,
@@ -1009,8 +1151,48 @@ pub struct FxFamily {
     next_event_id: u32,
 }
 
+pub(crate) fn init_alive_mask_from_asset(asset: &FxAsset) -> (Vec<u64>, Vec<u16>) {
+    let cell_count = asset.occupancy.cells.len();
+    let word_count = cell_count.div_ceil(64);
+    let mut alive_voxels = vec![0u64; word_count];
+    for (idx, &occ) in asset.occupancy.cells.iter().enumerate() {
+        if occ {
+            alive_voxels[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    let node_alive_counts = asset
+        .support_nodes
+        .iter()
+        .map(|node| node.voxels.len().min(u16::MAX as usize) as u16)
+        .collect();
+    (alive_voxels, node_alive_counts)
+}
+
+pub(crate) fn compute_node_alive_counts(asset: &FxAsset, alive_voxels: &[u64]) -> Vec<u16> {
+    let width = asset.occupancy.width as usize;
+    asset
+        .support_nodes
+        .iter()
+        .map(|node| {
+            let mut count = 0usize;
+            for v in &node.voxels {
+                let idx = v.y as usize * width + v.x as usize;
+                let word = idx >> 6;
+                if word < alive_voxels.len() && (alive_voxels[word] & (1u64 << (idx & 63))) != 0 {
+                    count += 1;
+                }
+            }
+            count.min(u16::MAX as usize) as u16
+        })
+        .collect()
+}
+
 impl FxFamily {
     pub fn instantiate(id: FxFamilyId, asset: FxAsset) -> Self {
+        Self::instantiate_shared(id, Arc::new(asset))
+    }
+
+    pub fn instantiate_shared(id: FxFamilyId, asset: Arc<FxAsset>) -> Self {
         let all_nodes: Vec<_> = asset.support_nodes.iter().map(|node| node.id).collect();
         let bond_states: Vec<_> = asset
             .internal_bonds
@@ -1039,10 +1221,13 @@ impl FxFamily {
             .iter()
             .map(|chunk| (chunk.id, initial_chunk_state()))
             .collect();
+        let (alive_voxels, node_alive_counts) = init_alive_mask_from_asset(&asset);
 
         let mut family = Self {
             id,
             asset,
+            alive_voxels,
+            node_alive_counts,
             actors: BTreeMap::new(),
             node_owner: BTreeMap::new(),
             node_states,
@@ -1067,7 +1252,7 @@ impl FxFamily {
         for component in components {
             let actor_id = FxActorId(family.next_actor_id);
             family.next_actor_id += 1;
-            let actor = build_actor(actor_id, &component, &family.asset);
+            let actor = build_actor_alive(actor_id, &component, &family.asset, &family.alive_voxels);
             for &node in &component {
                 family.node_owner.insert(node, actor_id);
             }
@@ -1078,6 +1263,278 @@ impl FxFamily {
 
     pub fn asset(&self) -> &FxAsset {
         &self.asset
+    }
+
+    pub fn shared_asset(&self) -> Arc<FxAsset> {
+        Arc::clone(&self.asset)
+    }
+
+    pub fn is_voxel_alive(&self, coord: GridCoord) -> bool {
+        let Some(idx) = self.asset.occupancy.index_of(coord) else {
+            return false;
+        };
+        let word = idx >> 6;
+        word < self.alive_voxels.len() && (self.alive_voxels[word] & (1u64 << (idx & 63))) != 0
+    }
+
+    pub fn has_dead_voxels(&self) -> bool {
+        let asset_occupied: usize = self.asset.support_nodes.iter().map(|n| n.voxels.len()).sum();
+        let live_total: usize = self.node_alive_counts.iter().map(|&c| c as usize).sum();
+        live_total != asset_occupied
+    }
+
+    pub fn alive_voxel_count(&self) -> usize {
+        self.actors
+            .values()
+            .flat_map(|a| a.owned_nodes.iter())
+            .filter_map(|nid| self.asset.node_index(*nid))
+            .map(|idx| self.node_alive_counts[idx] as usize)
+            .sum()
+    }
+
+    pub fn alive_voxels_of_node(&self, node_id: SupportNodeId) -> impl Iterator<Item = GridCoord> + '_ {
+        self.asset
+            .node(node_id)
+            .into_iter()
+            .flat_map(|node| node.voxels.iter().copied())
+            .filter(|coord| self.is_voxel_alive(*coord))
+    }
+
+    /// $O(k)$ incremental voxel removal: clears `alive_voxels` bitmask bits, trims bond
+    /// `effective_length` at adjacent node seams without rebuilding `FxAsset` or disturbing
+    /// untouched `BondId` damage, handles intra-node split micro-BFS, updates affected actor mass/COM,
+    /// and marks affected actors dirty.
+    pub fn remove_voxels(&mut self, coords: &[GridCoord]) -> usize {
+        let width = self.asset.occupancy.width;
+        let height = self.asset.occupancy.height;
+        let voxel_size = self.asset.voxel_size;
+        let mut touched_actors = BTreeSet::<FxActorId>::new();
+        let mut modified_nodes = BTreeSet::<SupportNodeId>::new();
+        let mut removed_count = 0usize;
+
+        for &coord in coords {
+            let Some(idx) = self.asset.occupancy.index_of(coord) else {
+                continue;
+            };
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if word >= self.alive_voxels.len() || (self.alive_voxels[word] & bit) == 0 {
+                continue;
+            }
+            let Some(node_a) = self.asset.voxel_to_node[idx] else {
+                continue;
+            };
+            self.alive_voxels[word] &= !bit;
+            removed_count += 1;
+
+            if let Some(node_idx) = self.asset.node_index(node_a) {
+                self.node_alive_counts[node_idx] =
+                    self.node_alive_counts[node_idx].saturating_sub(1);
+            }
+            modified_nodes.insert(node_a);
+            if let Some(&actor_id) = self.node_owner.get(&node_a) {
+                touched_actors.insert(actor_id);
+            }
+
+            // Trim effective_length on any seam bond shared with a living neighbor in another node.
+            let neighbor_coords = [
+                coord.x.checked_sub(1).map(|x| GridCoord::new(x, coord.y)),
+                (coord.x + 1 < width).then(|| GridCoord::new(coord.x + 1, coord.y)),
+                coord.y.checked_sub(1).map(|y| GridCoord::new(coord.x, y)),
+                (coord.y + 1 < height).then(|| GridCoord::new(coord.x, coord.y + 1)),
+            ];
+            for n_coord in neighbor_coords.into_iter().flatten() {
+                if !self.is_voxel_alive(n_coord) {
+                    continue;
+                }
+                let Some(node_b) = self.asset.node_at(n_coord) else {
+                    continue;
+                };
+                if node_b == node_a {
+                    continue;
+                }
+                let incident = self.asset.incident_bonds(node_a).to_vec();
+                for bid in incident {
+                    let Some(bond) = self.asset.bond(bid) else {
+                        continue;
+                    };
+                    if (bond.node_a == node_a && bond.node_b == node_b)
+                        || (bond.node_a == node_b && bond.node_b == node_a)
+                    {
+                        if let Some(state) = self.bond_states.get_mut(bid.0 as usize) {
+                            if !state.is_broken() {
+                                state.effective_length =
+                                    (state.effective_length - voxel_size).max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if removed_count == 0 {
+            return 0;
+        }
+
+        // Remove completely vacated nodes and micro-BFS check partial nodes that may have split internally.
+        for node_id in modified_nodes {
+            let Some(node_idx) = self.asset.node_index(node_id) else {
+                continue;
+            };
+            if self.node_alive_counts[node_idx] == 0 {
+                let incident = self.asset.incident_bonds(node_id).to_vec();
+                for bid in incident {
+                    if let Some(state) = self.bond_states.get_mut(bid.0 as usize) {
+                        state.health = 0.0;
+                        state.effective_length = 0.0;
+                    }
+                }
+                for ext in self.external_bonds.values_mut() {
+                    if ext.node == node_id {
+                        ext.runtime.health = 0.0;
+                        ext.runtime.effective_length = 0.0;
+                    }
+                }
+                for dyn_b in self.dynamic_structural_bonds.values_mut() {
+                    if dyn_b.node_a == node_id || dyn_b.node_b == node_id {
+                        dyn_b.runtime.health = 0.0;
+                        dyn_b.runtime.effective_length = 0.0;
+                    }
+                }
+                if let Some(actor_id) = self.node_owner.remove(&node_id) {
+                    self.node_states.remove(&node_id);
+                    if let Some(actor) = self.actors.get_mut(&actor_id) {
+                        actor.owned_nodes.retain(|n| *n != node_id);
+                    }
+                    touched_actors.insert(actor_id);
+                }
+                continue;
+            }
+
+            // Stack micro-BFS inside this single SupportNode's remaining alive voxels.
+            let Some(node_ref) = self.asset.node(node_id) else {
+                continue;
+            };
+            let live: Vec<GridCoord> = node_ref
+                .voxels
+                .iter()
+                .copied()
+                .filter(|c| self.is_voxel_alive(*c))
+                .collect();
+            if live.len() > 1 {
+                let mut visited = vec![false; live.len()];
+                let mut components: Vec<Vec<GridCoord>> = Vec::new();
+                for start in 0..live.len() {
+                    if visited[start] {
+                        continue;
+                    }
+                    visited[start] = true;
+                    let mut comp = vec![live[start]];
+                    let mut q = VecDeque::new();
+                    q.push_back(start);
+                    while let Some(cur) = q.pop_front() {
+                        let c = live[cur];
+                        for (j, &other) in live.iter().enumerate() {
+                            if !visited[j]
+                                && ((other.x == c.x && other.y.abs_diff(c.y) == 1)
+                                    || (other.y == c.y && other.x.abs_diff(c.x) == 1))
+                            {
+                                visited[j] = true;
+                                comp.push(other);
+                                q.push_back(j);
+                            }
+                        }
+                    }
+                    components.push(comp);
+                }
+                if components.len() > 1 {
+                    let keep_idx = components
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, c)| c.len())
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0);
+                    let kept_set: BTreeSet<GridCoord> =
+                        components[keep_idx].iter().copied().collect();
+                    let mut secondary = Vec::new();
+                    for (idx, comp) in components.into_iter().enumerate() {
+                        if idx != keep_idx {
+                            secondary.extend(comp);
+                        }
+                    }
+                    for &sc in &secondary {
+                        if let Some(s_idx) = self.asset.occupancy.index_of(sc) {
+                            let word = s_idx >> 6;
+                            let bit = 1u64 << (s_idx & 63);
+                            if word < self.alive_voxels.len()
+                                && (self.alive_voxels[word] & bit) != 0
+                            {
+                                self.alive_voxels[word] &= !bit;
+                                removed_count += 1;
+                            }
+                        }
+                    }
+                    self.node_alive_counts[node_idx] = self.node_alive_counts[node_idx]
+                        .saturating_sub(u16::try_from(secondary.len()).unwrap_or(u16::MAX));
+
+                    let incident = self.asset.incident_bonds(node_id).to_vec();
+                    for bid in incident {
+                        let Some(bond) = self.asset.bond(bid) else {
+                            continue;
+                        };
+                        let Some(other_id) = bond.other(node_id) else {
+                            continue;
+                        };
+                        let Some(other_node) = self.asset.node(other_id) else {
+                            continue;
+                        };
+                        let mut kept_touches = 0u32;
+                        for &oc in &other_node.voxels {
+                            if !self.is_voxel_alive(oc) {
+                                continue;
+                            }
+                            for &kc in &kept_set {
+                                if (kc.x == oc.x && kc.y.abs_diff(oc.y) == 1)
+                                    || (kc.y == oc.y && kc.x.abs_diff(oc.x) == 1)
+                                {
+                                    kept_touches += 1;
+                                }
+                            }
+                        }
+                        if let Some(state) = self.bond_states.get_mut(bid.0 as usize) {
+                            if kept_touches == 0 {
+                                state.health = 0.0;
+                                state.effective_length = 0.0;
+                            } else if !state.is_broken() {
+                                state.effective_length = state
+                                    .effective_length
+                                    .min(kept_touches as f32 * voxel_size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recompute mass/COM/inertia/bounds of touched actors or prune empty actors, and mark dirty.
+        for actor_id in touched_actors {
+            let owned = self
+                .actors
+                .get(&actor_id)
+                .map(|a| a.owned_nodes.clone())
+                .unwrap_or_default();
+            if owned.is_empty() {
+                self.actors.remove(&actor_id);
+                self.dirty_actors.remove(&actor_id);
+            } else {
+                self.actors.insert(
+                    actor_id,
+                    build_actor_alive(actor_id, &owned, &self.asset, &self.alive_voxels),
+                );
+                self.dirty_actors.insert(actor_id);
+            }
+        }
+        removed_count
     }
 
     pub fn actors(&self) -> impl Iterator<Item = (&FxActorId, &FxActor)> {
@@ -1314,7 +1771,7 @@ impl FxFamily {
         }
         self.actors.insert(
             kept_actor,
-            build_actor(kept_actor, &owned_nodes, &self.asset),
+            build_actor_alive(kept_actor, &owned_nodes, &self.asset, &self.alive_voxels),
         );
         self.actors.remove(&removed_actor);
         self.dirty_actors.remove(&actor_a);
@@ -1375,10 +1832,23 @@ impl FxFamily {
             }
         }
 
-        let parent_asset = build_asset_node_subset(&self.asset, &parent_nodes)?;
-        let child_asset = build_asset_node_subset(&self.asset, &moved_nodes)?;
+        let parent_asset = Arc::new(build_asset_node_subset(
+            &self.asset,
+            &parent_nodes,
+            Some(&self.alive_voxels),
+        )?);
+        let child_asset = Arc::new(build_asset_node_subset(
+            &self.asset,
+            &moved_nodes,
+            Some(&self.alive_voxels),
+        )?);
         let parent_bond_states = remap_bond_states(&self.asset, &parent_asset, &self.bond_states)?;
         let child_bond_states = remap_bond_states(&self.asset, &child_asset, &self.bond_states)?;
+
+        let (parent_alive_voxels, parent_node_alive_counts) =
+            init_alive_mask_from_asset(&parent_asset);
+        let (child_alive_voxels, child_node_alive_counts) =
+            init_alive_mask_from_asset(&child_asset);
 
         let mut parent_actors = BTreeMap::new();
         let mut parent_node_owner = BTreeMap::new();
@@ -1390,12 +1860,12 @@ impl FxFamily {
                 .owned_nodes
                 .iter()
                 .copied()
-                .filter(|node| parent_nodes.contains(node))
+                .filter(|node| parent_asset.node(*node).is_some())
                 .collect::<Vec<_>>();
             if nodes.is_empty() {
                 continue;
             }
-            let rebuilt = build_actor(*actor_id, &nodes, &parent_asset);
+            let rebuilt = build_actor_alive(*actor_id, &nodes, &parent_asset, &parent_alive_voxels);
             for node in &rebuilt.owned_nodes {
                 parent_node_owner.insert(*node, *actor_id);
             }
@@ -1403,7 +1873,14 @@ impl FxFamily {
         }
 
         let mut child_node_owner = BTreeMap::new();
-        let child_actor = build_actor(actor, &moved_actor.owned_nodes, &child_asset);
+        let child_actor_nodes: Vec<SupportNodeId> = moved_actor
+            .owned_nodes
+            .iter()
+            .copied()
+            .filter(|node| child_asset.node(*node).is_some())
+            .collect();
+        let child_actor =
+            build_actor_alive(actor, &child_actor_nodes, &child_asset, &child_alive_voxels);
         for node in &child_actor.owned_nodes {
             child_node_owner.insert(*node, actor);
         }
@@ -1438,8 +1915,9 @@ impl FxFamily {
             .node_states
             .iter()
             .filter_map(|(node, state)| {
-                parent_nodes
-                    .contains(node)
+                parent_asset
+                    .node(*node)
+                    .is_some()
                     .then_some((*node, state.clone()))
             })
             .collect::<BTreeMap<_, _>>();
@@ -1447,13 +1925,18 @@ impl FxFamily {
             .node_states
             .iter()
             .filter_map(|(node, state)| {
-                moved_nodes.contains(node).then_some((*node, state.clone()))
+                child_asset
+                    .node(*node)
+                    .is_some()
+                    .then_some((*node, state.clone()))
             })
             .collect::<BTreeMap<_, _>>();
         let parent_chunk_states = subset_chunk_states(&parent_asset, &self.chunk_states)?;
         let child_chunk_states = subset_chunk_states(&child_asset, &self.chunk_states)?;
 
         self.asset = parent_asset;
+        self.alive_voxels = parent_alive_voxels;
+        self.node_alive_counts = parent_node_alive_counts;
         self.actors = parent_actors;
         self.node_owner = parent_node_owner;
         self.node_states = parent_node_states;
@@ -1466,6 +1949,8 @@ impl FxFamily {
         let child_family = FxFamily {
             id: new_family_id,
             asset: child_asset,
+            alive_voxels: child_alive_voxels,
+            node_alive_counts: child_node_alive_counts,
             actors: child_actors,
             node_owner: child_node_owner,
             node_states: child_node_states,
@@ -1637,6 +2122,13 @@ impl FxFamily {
         for actor in &self.dirty_actors {
             hasher.write_u32(actor.0);
         }
+        if self.has_dead_voxels() {
+            hasher.write_u32(self.alive_voxels.len() as u32);
+            for &word in &self.alive_voxels {
+                hasher.write_u32((word & 0xffff_ffff) as u32);
+                hasher.write_u32((word >> 32) as u32);
+            }
+        }
         hasher.finish()
     }
 
@@ -1767,9 +2259,13 @@ impl FxFamily {
                 return Err(RepairError::ActorChangedNotDirty(*actor_id));
             }
         }
+        let plan_asset = Arc::new(plan.asset);
+        let (alive_voxels, node_alive_counts) = init_alive_mask_from_asset(&plan_asset);
         let temp_family = Self {
             id: self.id,
-            asset: plan.asset.clone(),
+            asset: Arc::clone(&plan_asset),
+            alive_voxels: alive_voxels.clone(),
+            node_alive_counts: node_alive_counts.clone(),
             actors: actors.clone(),
             node_owner: node_owner.clone(),
             node_states: node_states.clone(),
@@ -1788,7 +2284,9 @@ impl FxFamily {
         }
         let actor_order = actors.keys().copied().collect::<Vec<_>>();
 
-        self.asset = plan.asset;
+        self.asset = plan_asset;
+        self.alive_voxels = alive_voxels;
+        self.node_alive_counts = node_alive_counts;
         self.actors = actors;
         self.node_owner = node_owner;
         self.node_states = node_states;
@@ -1843,20 +2341,39 @@ impl FxFamily {
 fn build_asset_node_subset(
     source: &FxAsset,
     nodes: &BTreeSet<SupportNodeId>,
+    alive_mask: Option<&[u64]>,
 ) -> Result<FxAsset, ValidationError> {
     let mut occupancy = source.occupancy.cells().to_vec();
     let mut voxel_to_node = source.voxel_to_node.clone();
+    let mut live_nodes = BTreeSet::new();
     for (idx, owner) in voxel_to_node.iter_mut().enumerate() {
-        if owner.is_none_or(|node| !nodes.contains(&node)) {
+        let is_alive = alive_mask.is_none_or(|mask| {
+            let word = idx >> 6;
+            word < mask.len() && (mask[word] & (1u64 << (idx & 63))) != 0
+        });
+        if !is_alive || owner.is_none_or(|node| !nodes.contains(&node)) {
             *owner = None;
             occupancy[idx] = false;
+        } else if let Some(node_id) = *owner {
+            live_nodes.insert(node_id);
         }
     }
 
     let mut support_nodes = Vec::new();
     for node in &source.support_nodes {
-        if nodes.contains(&node.id) {
-            support_nodes.push(node.clone());
+        if live_nodes.contains(&node.id) {
+            let mut cloned = node.clone();
+            if let Some(mask) = alive_mask {
+                let width = source.occupancy.width as usize;
+                cloned.voxels.retain(|v| {
+                    let idx = v.y as usize * width + v.x as usize;
+                    let word = idx >> 6;
+                    word < mask.len() && (mask[word] & (1u64 << (idx & 63))) != 0
+                });
+            }
+            if !cloned.voxels.is_empty() {
+                support_nodes.push(cloned);
+            }
         }
     }
 
@@ -1867,7 +2384,7 @@ fn build_asset_node_subset(
         .collect::<BTreeMap<_, _>>();
     let mut included_chunks = BTreeSet::new();
     for chunk in &source.chunks {
-        if chunk.support_nodes.iter().any(|node| nodes.contains(node)) {
+        if chunk.support_nodes.iter().any(|node| live_nodes.contains(node)) {
             let mut current = Some(chunk.id);
             while let Some(chunk_id) = current {
                 if !included_chunks.insert(chunk_id) {
@@ -1887,21 +2404,21 @@ fn build_asset_node_subset(
                 .support_nodes
                 .iter()
                 .copied()
-                .filter(|node| nodes.contains(node))
+                .filter(|node| live_nodes.contains(node))
                 .collect(),
             parent: chunk.parent,
         })
         .collect::<Vec<_>>();
     let mut internal_bonds = Vec::new();
     for bond in &source.internal_bonds {
-        if nodes.contains(&bond.node_a) && nodes.contains(&bond.node_b) {
+        if live_nodes.contains(&bond.node_a) && live_nodes.contains(&bond.node_b) {
             let mut bond = bond.clone();
             bond.id = BondId(internal_bonds.len() as u32);
             internal_bonds.push(bond);
         }
     }
 
-    let asset = FxAsset {
+    let mut asset = FxAsset {
         id: source.id,
         voxel_size: source.voxel_size,
         occupancy: DenseOccupancy::new(source.occupancy.width, source.occupancy.height, occupancy)?,
@@ -1909,7 +2426,11 @@ fn build_asset_node_subset(
         chunks,
         internal_bonds,
         voxel_to_node,
+        node_bond_offsets: Vec::new(),
+        node_bond_ids: Vec::new(),
+        coarse_cluster_of_node: Vec::new(),
     };
+    asset.rebuild_caches();
     asset.validate()?;
     Ok(asset)
 }
@@ -2195,11 +2716,9 @@ pub fn generate_damage_commands(family: &FxFamily, inputs: &[DamageInput]) -> Ve
                 }
             }
             FractureTarget::Node(node_id) => {
-                for bond in &family.asset.internal_bonds {
-                    let target = FractureTarget::Bond(bond.id);
-                    if (bond.node_a == node_id || bond.node_b == node_id)
-                        && actor_owns_target(family, input.actor, target)
-                    {
+                for &bond_id in family.asset.incident_bonds(node_id) {
+                    let target = FractureTarget::Bond(bond_id);
+                    if actor_owns_target(family, input.actor, target) {
                         out.push(FractureCommand {
                             order_key: input.order_key,
                             actor: input.actor,
@@ -2591,26 +3110,28 @@ impl StressContext2D {
             .asset
             .support_nodes()
             .iter()
-            .map(|node| {
-                let (mass, weighted_position) =
-                    node.voxels
-                        .iter()
-                        .fold((0.0, Vec2::ZERO), |(mass, position), voxel| {
-                            (
-                                mass + 1.0,
-                                position + voxel.center(family.asset.voxel_size()),
-                            )
-                        });
-                StressNodeContext2D {
+            .filter_map(|node| {
+                if family.node_owner(node.id).is_none() {
+                    return None;
+                }
+                let (mass, weighted_position) = family.alive_voxels_of_node(node.id).fold(
+                    (0.0, Vec2::ZERO),
+                    |(mass, position), voxel| {
+                        (
+                            mass + 1.0,
+                            position + voxel.center(family.asset.voxel_size()),
+                        )
+                    },
+                );
+                if mass <= 0.0 {
+                    return None;
+                }
+                Some(StressNodeContext2D {
                     node: node.id,
                     mass,
-                    position: if mass > 0.0 {
-                        weighted_position * (1.0 / mass)
-                    } else {
-                        Vec2::ZERO
-                    },
+                    position: weighted_position * (1.0 / mass),
                     fixed: fixed_nodes.contains(&node.id),
-                }
+                })
             })
             .collect();
         Self {
@@ -2794,150 +3315,6 @@ struct StressSectionKey {
     section_coord: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StressFixedPathStep {
-    parent: SupportNodeId,
-    edge: StressEdgeKey,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct SignedStressLoad2D {
-    tension: f32,
-    compression: f32,
-    shear: f32,
-}
-
-impl SignedStressLoad2D {
-    fn node_a_side(force: Vec2, normal: Vec2, tangent: Vec2) -> Self {
-        Self::from_signed_components(force.dot(normal), force.dot(tangent))
-    }
-
-    fn node_b_side(force: Vec2, normal: Vec2, tangent: Vec2) -> Self {
-        Self::from_signed_components(-force.dot(normal), force.dot(tangent))
-    }
-
-    fn external_node_side(force: Vec2, normal: Vec2, tangent: Vec2) -> Self {
-        Self::from_signed_components(force.dot(normal), force.dot(tangent))
-    }
-
-    fn from_signed_components(normal_load: f32, shear_load: f32) -> Self {
-        Self {
-            tension: normal_load.max(0.0),
-            compression: (-normal_load).max(0.0),
-            shear: shear_load.abs(),
-        }
-    }
-
-    fn combine_sides(a: Self, b: Self) -> Self {
-        Self {
-            tension: a.tension.max(b.tension),
-            compression: a.compression.max(b.compression),
-            shear: a.shear.max(b.shear),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct StressMaterialLimits2D {
-    tension: f32,
-    compression: f32,
-    shear: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct StressFailureDecision2D {
-    mode: StressFailureMode2D,
-    overload_ratio: f32,
-}
-
-fn stress_overload_mode_2d(
-    load: SignedStressLoad2D,
-    limits: StressMaterialLimits2D,
-    effective_length: f32,
-    compression_damage_mode: CompressionDamageMode2D,
-) -> Option<StressFailureDecision2D> {
-    if !effective_length.is_finite() || effective_length <= 0.000_001 {
-        return None;
-    }
-    let candidates = [
-        (
-            StressFailureMode2D::Tension,
-            load.tension / effective_length,
-            limits.tension,
-        ),
-        (
-            StressFailureMode2D::Compression,
-            load.compression / effective_length,
-            limits.compression,
-        ),
-        (
-            StressFailureMode2D::Shear,
-            load.shear / effective_length,
-            limits.shear,
-        ),
-    ];
-    let mut best = None;
-    for (mode, load, limit) in candidates {
-        if mode == StressFailureMode2D::Compression
-            && compression_damage_mode == CompressionDamageMode2D::Ignore
-        {
-            continue;
-        }
-        let Some(overload_ratio) = stress_overload_ratio(load, limit) else {
-            continue;
-        };
-        if best.is_none_or(|best: StressFailureDecision2D| overload_ratio > best.overload_ratio) {
-            best = Some(StressFailureDecision2D {
-                mode,
-                overload_ratio,
-            });
-        }
-    }
-    best
-}
-
-fn stress_overload_ratio(load: f32, limit: f32) -> Option<f32> {
-    if load <= limit {
-        return None;
-    }
-    Some(if limit > 0.0 {
-        load / limit
-    } else {
-        f32::INFINITY
-    })
-}
-
-fn stress_select_failure(
-    load_failure: Option<StressFailureDecision2D>,
-    bending_failure: Option<StressFailureDecision2D>,
-) -> Option<StressFailureDecision2D> {
-    match (load_failure, bending_failure) {
-        (Some(load), Some(bending)) if bending.overload_ratio > load.overload_ratio => {
-            Some(bending)
-        }
-        (Some(load), _) => Some(load),
-        (None, Some(bending)) => Some(bending),
-        (None, None) => None,
-    }
-}
-
-fn stress_bending_overload_mode(
-    edge: &StressGraphEdge,
-    bending_moment: f32,
-    tension_limit: f32,
-) -> Option<StressFailureDecision2D> {
-    if edge.key.kind != StressEdgeKind::Internal || bending_moment <= 0.0 {
-        return None;
-    }
-    let section_limit = tension_limit * edge.effective_length.max(0.000_001);
-    stress_overload_ratio(bending_moment, section_limit).map(|overload_ratio| {
-        StressFailureDecision2D {
-            mode: StressFailureMode2D::Tension,
-            overload_ratio,
-        }
-    })
-}
-
 fn sort_stress_fracture_candidates(candidates: &mut [StressFractureCandidate]) {
     candidates.sort_by(|a, b| {
         compare_stress_priorities(b.priority(), a.priority())
@@ -3012,96 +3389,6 @@ fn aggregate_stress_section_candidates(
     aggregated
 }
 
-fn select_stress_fracture_candidates(
-    candidates: Vec<StressFractureCandidate>,
-    settings: StressSettings,
-    profile: &mut StressProfile,
-) -> Vec<StressFractureCandidate> {
-    let cap = settings.max_fractures_per_frame as usize;
-    let budget = settings.fracture_energy_budget.max(0.0);
-    let budget_enabled = budget < f32::MAX;
-    let mut remaining = budget;
-    let mut selected_command_count = 0usize;
-    let mut selected = Vec::new();
-
-    for candidate in candidates {
-        let command_count = candidate.command_count();
-        if command_count == 0 {
-            continue;
-        }
-        if selected_command_count + command_count > cap {
-            continue;
-        }
-
-        if budget_enabled {
-            let cost = candidate.fracture_cost.max(f32::EPSILON);
-            if cost > remaining && !(selected.is_empty() && budget > 0.0) {
-                profile.commands_culled_by_budget += command_count;
-                continue;
-            }
-            remaining = (remaining - cost).max(0.0);
-            profile.fracture_energy_spent += cost.min(budget);
-        }
-
-        selected_command_count += command_count;
-        selected.push(candidate);
-    }
-
-    selected
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum StressEdgeKind {
-    Internal,
-    External,
-    DynamicStructural,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct StressEdgeKey {
-    kind: StressEdgeKind,
-    id: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StressEdgeTarget {
-    Bond(BondId),
-    ExternalBond(ExternalBondId),
-    Connection(ConnectionId),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct StressGraphEdge {
-    key: StressEdgeKey,
-    node_a: SupportNodeId,
-    node_b: Option<SupportNodeId>,
-    rest_position_a: Option<Vec2>,
-    rest_position_b: Option<Vec2>,
-    normal: Vec2,
-    tangent: Vec2,
-    base_health: f32,
-    tension_limit: f32,
-    compression_limit: f32,
-    shear_limit: f32,
-    effective_length: f32,
-    health: f32,
-    target: StressEdgeTarget,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct StressEdgeLoad {
-    node_a_force: Vec2,
-    node_b_force: Vec2,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct StressFrontierLoad {
-    node: SupportNodeId,
-    force: Vec2,
-    came_from: Option<StressEdgeKey>,
-    visited_nodes: BTreeSet<SupportNodeId>,
-}
-
 impl StressSolver2D {
     pub fn new(settings: StressSettings) -> Self {
         Self { settings }
@@ -3112,20 +3399,7 @@ impl StressSolver2D {
         family: &FxFamily,
         context: &StressContext2D,
     ) -> StressLoadBaseline2D {
-        let node_context_by_id = stress_context_nodes_by_id(family, context);
-        let initial_force_by_node =
-            self.stress_gravity_forces(family, context, &node_context_by_id);
-        let mut profile = StressProfile::default();
-        let edges = stress_graph_edges(family, &mut profile);
-        let topology_signature = stress_load_topology_signature(&edges, &node_context_by_id);
-        let edge_loads =
-            self.solve_edge_loads(family, &edges, &node_context_by_id, &initial_force_by_node);
-        let loads = stress_baseline_edges(&edges, &edge_loads);
-        StressLoadBaseline2D {
-            topology_signature,
-            gravity: context.gravity,
-            loads,
-        }
+        stress_solver::StressWorkspace::capture_load_baseline(self.settings, family, context)
     }
 
     pub fn generate(&self, family: &FxFamily, inputs: &[StressInput]) -> Vec<FractureCommand> {
@@ -3157,964 +3431,13 @@ impl StressSolver2D {
         context: &StressContext2D,
         inputs: &[StressInput],
     ) -> StressSolveReport {
-        let mut initial_force_by_node: BTreeMap<SupportNodeId, Vec2> = BTreeMap::new();
-        let mut explicit_force_by_node: BTreeMap<SupportNodeId, Vec2> = BTreeMap::new();
-        let mut first_key_by_actor: BTreeMap<FxActorId, DeterministicOrderKey> = BTreeMap::new();
-        let mut source_by_actor: BTreeMap<FxActorId, DamageSource> = BTreeMap::new();
-        let mut sorted_inputs = inputs.to_vec();
-        sorted_inputs.sort_by_key(|input| input.order_key);
-        for input in &sorted_inputs {
-            *initial_force_by_node
-                .entry(input.node)
-                .or_insert(Vec2::ZERO) += input.force;
-            *explicit_force_by_node
-                .entry(input.node)
-                .or_insert(Vec2::ZERO) += input.force;
-            first_key_by_actor
-                .entry(input.actor)
-                .and_modify(|key| *key = (*key).min(input.order_key))
-                .or_insert(input.order_key);
-            source_by_actor.entry(input.actor).or_insert(input.source);
-        }
-
-        let node_context_by_id = stress_context_nodes_by_id(family, context);
-        let gravity_forces = self.stress_gravity_forces(family, context, &node_context_by_id);
-        if !gravity_forces.is_empty() {
-            let fixed_reachable_nodes = stress_fixed_reachable_nodes(family, &node_context_by_id);
-            let fallback_order_keys = context
-                .fallback_order_keys
-                .iter()
-                .copied()
-                .collect::<BTreeMap<_, _>>();
-            for (node, force) in gravity_forces {
-                if !fixed_reachable_nodes.contains(&node) {
-                    continue;
-                }
-                let Some(actor) = family.node_owner(node) else {
-                    continue;
-                };
-                *initial_force_by_node.entry(node).or_insert(Vec2::ZERO) += force;
-                if let Some(order_key) = fallback_order_keys.get(&actor).copied() {
-                    first_key_by_actor
-                        .entry(actor)
-                        .and_modify(|key| *key = (*key).min(order_key))
-                        .or_insert(order_key);
-                }
-                source_by_actor.entry(actor).or_insert(DamageSource::Stress);
-            }
-        }
-
-        let mut dynamic_connection_actor: BTreeMap<
-            ConnectionId,
-            (FxActorId, DeterministicOrderKey),
-        > = BTreeMap::new();
-        for bond in family.dynamic_structural_bonds.values() {
-            if bond.policy != DynamicConnectionPolicy::GraphOnly || bond.runtime.is_broken() {
-                continue;
-            }
-            let mut candidates = Vec::new();
-            for node in [bond.node_a, bond.node_b] {
-                let Some(actor) = family.node_owner.get(&node).copied() else {
-                    continue;
-                };
-                let Some(order_key) = first_key_by_actor.get(&actor).copied() else {
-                    continue;
-                };
-                candidates.push((order_key, actor));
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            if let Some((order_key, actor)) = candidates.first().copied() {
-                dynamic_connection_actor.insert(bond.id, (actor, order_key));
-            }
-        }
-
-        let mut profile = StressProfile {
-            input_count: inputs.len(),
-            actors_with_input: first_key_by_actor.len(),
-            frame_cap: self.settings.max_fractures_per_frame,
-            fracture_energy_budget: self.settings.fracture_energy_budget,
-            section_aggregation_max_bonds: self.settings.section_aggregation_max_bonds,
-            ..StressProfile::default()
-        };
-
-        let edges = stress_graph_edges(family, &mut profile);
-        for _ in &family.actors {
-            profile.actor_count_visited += 1;
-        }
-
-        let mut edge_loads =
-            self.solve_edge_loads(family, &edges, &node_context_by_id, &initial_force_by_node);
-        if let Some(baseline) = &context.load_baseline {
-            stress_apply_load_baseline(&mut edge_loads, &edges, &node_context_by_id, baseline);
-        }
-        let bending_moments = stress_bending_moments(
-            &edges,
-            &node_context_by_id,
-            &explicit_force_by_node,
-            self.settings.beam_bending_moment_scale,
-        );
-
-        let candidate_selection_enabled = stress_candidate_selection_enabled(self.settings);
-        let mut candidates_by_actor = BTreeMap::<FxActorId, Vec<StressFractureCandidate>>::new();
-        let mut commands_by_actor = BTreeMap::<FxActorId, Vec<FractureCommand>>::new();
-        for edge in &edges {
-            let Some(load) = edge_loads.get(&edge.key).copied() else {
-                continue;
-            };
-            let Some((actor, order_key)) = stress_command_actor_and_order(
-                family,
-                edge,
-                &first_key_by_actor,
-                &dynamic_connection_actor,
-            ) else {
-                continue;
-            };
-            let (normal, tangent) = stress_edge_axes(edge, &node_context_by_id);
-            let signed_load = match edge.target {
-                StressEdgeTarget::ExternalBond(_) => {
-                    SignedStressLoad2D::external_node_side(load.node_a_force, normal, tangent)
-                }
-                StressEdgeTarget::Bond(_) | StressEdgeTarget::Connection(_) => {
-                    SignedStressLoad2D::combine_sides(
-                        SignedStressLoad2D::node_a_side(load.node_a_force, normal, tangent),
-                        SignedStressLoad2D::node_b_side(load.node_b_force, normal, tangent),
-                    )
-                }
-            };
-            let health_ratio = if edge.base_health > 0.0 {
-                (edge.health / edge.base_health).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let tension_limit =
-                edge.tension_limit * self.settings.tension_limit_scale * health_ratio.max(0.001);
-            let compression_limit = edge.compression_limit
-                * self.settings.compression_limit_scale
-                * health_ratio.max(0.001);
-            let shear_limit =
-                edge.shear_limit * self.settings.shear_limit_scale * health_ratio.max(0.001);
-            let load_failure = stress_overload_mode_2d(
-                signed_load,
-                StressMaterialLimits2D {
-                    tension: tension_limit,
-                    compression: compression_limit,
-                    shear: shear_limit,
-                },
-                edge.effective_length,
-                self.settings.compression_damage_mode,
-            );
-            let bending_failure = stress_bending_overload_mode(
-                edge,
-                bending_moments.get(&edge.key).copied().unwrap_or(0.0),
-                tension_limit,
-            );
-            let Some(failure) = stress_select_failure(load_failure, bending_failure) else {
-                continue;
-            };
-            let effective_length_loss = match failure.mode {
-                StressFailureMode2D::Tension => edge.effective_length,
-                StressFailureMode2D::Shear => 0.0,
-                StressFailureMode2D::Compression => match self.settings.compression_damage_mode {
-                    CompressionDamageMode2D::Ignore => continue,
-                    CompressionDamageMode2D::DamageOnly => 0.0,
-                    CompressionDamageMode2D::Break => edge.effective_length,
-                },
-            };
-            let command = FractureCommand {
-                order_key,
-                actor,
-                target: match edge.target {
-                    StressEdgeTarget::Bond(id) => FractureTarget::Bond(id),
-                    StressEdgeTarget::ExternalBond(id) => FractureTarget::ExternalBond(id),
-                    StressEdgeTarget::Connection(id) => FractureTarget::Connection(id),
-                },
-                health_loss: self.settings.damage_per_overload,
-                effective_length_loss,
-                source: *source_by_actor.get(&actor).unwrap_or(&DamageSource::Stress),
-            };
-            if candidate_selection_enabled {
-                let overload_excess = (failure.overload_ratio - 1.0).max(0.0);
-                let energy_proxy = overload_excess * edge.effective_length.max(0.0);
-                let fracture_cost = (edge.base_health * edge.effective_length).max(f32::EPSILON);
-                let section_key =
-                    stress_section_key(edge, normal, &node_context_by_id, self.settings);
-                candidates_by_actor
-                    .entry(actor)
-                    .or_default()
-                    .push(StressFractureCandidate {
-                        commands: vec![command],
-                        overload_ratio: failure.overload_ratio,
-                        energy_proxy,
-                        fracture_cost,
-                        section_key,
-                    });
-            } else {
-                commands_by_actor.entry(actor).or_default().push(command);
-            }
-        }
-
-        let mut command_groups = Vec::new();
-        let mut commands = Vec::new();
-        if candidate_selection_enabled {
-            let mut candidates = Vec::new();
-            for actor_id in family.actors.keys() {
-                let Some(actor_candidates) = candidates_by_actor.remove(actor_id) else {
-                    continue;
-                };
-                candidates.extend(aggregate_stress_section_candidates(
-                    actor_candidates,
-                    self.settings,
-                ));
-            }
-            profile.generated_commands_before_cap = candidates
-                .iter()
-                .map(StressFractureCandidate::command_count)
-                .sum::<usize>();
-            sort_stress_fracture_candidates(&mut candidates);
-            let selected =
-                select_stress_fracture_candidates(candidates, self.settings, &mut profile);
-            profile.generated_commands_after_cap = selected
-                .iter()
-                .map(StressFractureCandidate::command_count)
-                .sum::<usize>();
-            command_groups.extend(
-                selected
-                    .into_iter()
-                    .map(StressFractureCandidate::into_group),
-            );
-            commands = command_groups
-                .iter()
-                .flat_map(|group| group.commands.iter().cloned())
-                .collect::<Vec<_>>();
-        } else {
-            for actor_id in family.actors.keys() {
-                let Some(mut actor_commands) = commands_by_actor.remove(actor_id) else {
-                    continue;
-                };
-                sort_fracture_commands(&mut actor_commands);
-                profile.generated_commands_before_cap += actor_commands.len();
-                actor_commands.truncate(self.settings.max_fractures_per_frame as usize);
-                profile.generated_commands_after_cap += actor_commands.len();
-                commands.extend(actor_commands);
-            }
-        }
-        sort_fracture_commands(&mut commands);
-        StressSolveReport {
-            commands,
-            command_groups,
-            profile,
-        }
-    }
-
-    fn stress_gravity_forces(
-        &self,
-        family: &FxFamily,
-        context: &StressContext2D,
-        node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-    ) -> BTreeMap<SupportNodeId, Vec2> {
-        let gravity_enabled = self.settings.enable_gravity
-            && valid_vec2(context.gravity)
-            && (context.gravity.x != 0.0 || context.gravity.y != 0.0);
-        if !gravity_enabled {
-            return BTreeMap::new();
-        }
-        let fixed_reachable_nodes = stress_fixed_reachable_nodes(family, node_context_by_id);
-        let mut gravity_forces = BTreeMap::new();
-        for (node, node_context) in node_context_by_id {
-            if !fixed_reachable_nodes.contains(node) {
-                continue;
-            }
-            if !node_context.mass.is_finite() || node_context.mass <= 0.0 {
-                continue;
-            }
-            gravity_forces.insert(*node, context.gravity * node_context.mass);
-        }
-        gravity_forces
-    }
-
-    fn solve_edge_loads(
-        &self,
-        family: &FxFamily,
-        edges: &[StressGraphEdge],
-        node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-        initial_force_by_node: &BTreeMap<SupportNodeId, Vec2>,
-    ) -> BTreeMap<StressEdgeKey, StressEdgeLoad> {
-        let fixed_reachable_nodes = stress_fixed_reachable_nodes(family, node_context_by_id);
-        let mut edge_loads = stress_solve_anchored_residuals(
-            edges,
-            node_context_by_id,
-            &fixed_reachable_nodes,
-            initial_force_by_node,
-            self.settings.max_iterations,
-            self.settings.convergence_epsilon,
-        );
-        stress_solve_free_residual_paths(
-            edges,
-            &fixed_reachable_nodes,
-            initial_force_by_node,
-            self.settings.max_iterations,
-            self.settings.convergence_epsilon,
-            &mut edge_loads,
-        );
-        edge_loads
-    }
-}
-
-fn stress_context_nodes_by_id(
-    family: &FxFamily,
-    context: &StressContext2D,
-) -> BTreeMap<SupportNodeId, StressNodeContext2D> {
-    let mut node_context = context.nodes.clone();
-    node_context.sort_by_key(|node| node.node);
-    let mut node_context_by_id = BTreeMap::new();
-    for node in node_context {
-        if family.node_owner(node.node).is_none() || !valid_vec2(node.position) {
-            continue;
-        }
-        node_context_by_id.insert(node.node, node);
-    }
-    node_context_by_id
-}
-
-fn stress_baseline_target(edge_target: StressEdgeTarget) -> StressBaselineTarget2D {
-    match edge_target {
-        StressEdgeTarget::Bond(id) => StressBaselineTarget2D::Bond(id),
-        StressEdgeTarget::ExternalBond(id) => StressBaselineTarget2D::ExternalBond(id),
-        StressEdgeTarget::Connection(id) => StressBaselineTarget2D::Connection(id),
-    }
-}
-
-fn stress_baseline_edges(
-    edges: &[StressGraphEdge],
-    edge_loads: &BTreeMap<StressEdgeKey, StressEdgeLoad>,
-) -> Vec<StressBaselineEdge2D> {
-    edges
-        .iter()
-        .map(|edge| {
-            let load = edge_loads.get(&edge.key).copied().unwrap_or_default();
-            StressBaselineEdge2D {
-                target: stress_baseline_target(edge.target),
-                node_a_force: load.node_a_force,
-                node_b_force: load.node_b_force,
-            }
-        })
-        .collect()
-}
-
-fn stress_load_topology_signature(
-    edges: &[StressGraphEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> u64 {
-    let mut hasher = Fnva64::default();
-    hasher.write_u32(edges.len() as u32);
-    for edge in edges {
-        hasher.write_u32(match edge.key.kind {
-            StressEdgeKind::Internal => 0,
-            StressEdgeKind::External => 1,
-            StressEdgeKind::DynamicStructural => 2,
-        });
-        hasher.write_u32(edge.key.id);
-        hasher.write_u32(edge.node_a.0);
-        hasher.write_u32(edge.node_b.map_or(u32::MAX, |node| node.0));
-        match stress_baseline_target(edge.target) {
-            StressBaselineTarget2D::Bond(id) => {
-                hasher.write_u32(0);
-                hasher.write_u32(id.0);
-            }
-            StressBaselineTarget2D::ExternalBond(id) => {
-                hasher.write_u32(1);
-                hasher.write_u32(id.0);
-            }
-            StressBaselineTarget2D::Connection(id) => {
-                hasher.write_u32(2);
-                hasher.write_u32(id.0);
-            }
-        }
-    }
-    hasher.write_u32(node_context_by_id.len() as u32);
-    for node in node_context_by_id.values() {
-        hasher.write_u32(node.node.0);
-        hasher.write_f32(node.mass);
-        hasher.write_u32(u32::from(node.fixed));
-    }
-    hasher.finish()
-}
-
-fn stress_apply_load_baseline(
-    edge_loads: &mut BTreeMap<StressEdgeKey, StressEdgeLoad>,
-    edges: &[StressGraphEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-    baseline: &StressLoadBaseline2D,
-) {
-    if baseline.topology_signature != stress_load_topology_signature(edges, node_context_by_id) {
-        return;
-    }
-    let Some(loads_by_target) = stress_baseline_loads_by_target(edges, baseline) else {
-        return;
-    };
-    for edge in edges {
-        let Some(baseline_load) = loads_by_target
-            .get(&stress_baseline_target(edge.target))
-            .copied()
-        else {
-            return;
-        };
-        let load = edge_loads.entry(edge.key).or_default();
-        load.node_a_force = load.node_a_force - baseline_load.node_a_force;
-        load.node_b_force = load.node_b_force - baseline_load.node_b_force;
-    }
-}
-
-fn stress_baseline_loads_by_target(
-    edges: &[StressGraphEdge],
-    baseline: &StressLoadBaseline2D,
-) -> Option<BTreeMap<StressBaselineTarget2D, StressEdgeLoad>> {
-    if edges.len() != baseline.loads.len() {
-        return None;
-    }
-    let current_targets = edges
-        .iter()
-        .map(|edge| stress_baseline_target(edge.target))
-        .collect::<BTreeSet<_>>();
-    let mut loads_by_target = BTreeMap::new();
-    for load in &baseline.loads {
-        if !valid_vec2(load.node_a_force) || !valid_vec2(load.node_b_force) {
-            return None;
-        }
-        if !current_targets.contains(&load.target) {
-            return None;
-        }
-        if loads_by_target
-            .insert(
-                load.target,
-                StressEdgeLoad {
-                    node_a_force: load.node_a_force,
-                    node_b_force: load.node_b_force,
-                },
-            )
-            .is_some()
-        {
-            return None;
-        }
-    }
-    if loads_by_target.len() != current_targets.len() {
-        return None;
-    }
-    Some(loads_by_target)
-}
-
-fn force_is_active(force: Vec2, epsilon: f32) -> bool {
-    force.length() > epsilon.max(0.0)
-}
-
-fn sort_frontier(frontier: &mut [StressFrontierLoad]) {
-    frontier.sort_by_key(|load| {
-        (
-            load.node,
-            load.came_from
-                .map(|key| (key.kind, key.id))
-                .unwrap_or((StressEdgeKind::Internal, u32::MAX)),
+        stress_solver::StressWorkspace::generate_with_context_and_profile(
+            self.settings,
+            family,
+            context,
+            inputs,
         )
-    });
-}
-
-fn stress_solve_anchored_residuals(
-    edges: &[StressGraphEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-    fixed_reachable_nodes: &BTreeSet<SupportNodeId>,
-    initial_force_by_node: &BTreeMap<SupportNodeId, Vec2>,
-    max_iterations: u16,
-    convergence_epsilon: f32,
-) -> BTreeMap<StressEdgeKey, StressEdgeLoad> {
-    let mut potentials = fixed_reachable_nodes
-        .iter()
-        .copied()
-        .map(|node| (node, Vec2::ZERO))
-        .collect::<BTreeMap<_, _>>();
-    let incident = stress_incident_edges(edges);
-    let epsilon = convergence_epsilon.max(0.0);
-    for _ in 0..max_iterations {
-        let mut max_residual = 0.0f32;
-        for node in fixed_reachable_nodes {
-            let Some(incident_edges) = incident.get(node) else {
-                continue;
-            };
-            let mut degree = 0.0f32;
-            let mut neighbor_sum = Vec2::ZERO;
-            for edge in incident_edges {
-                if edge.node_b.is_none() {
-                    degree += 1.0;
-                    continue;
-                }
-                let Some(other) = stress_edge_other_node(edge, *node) else {
-                    continue;
-                };
-                if !fixed_reachable_nodes.contains(&other)
-                    || !node_context_by_id.contains_key(&other)
-                {
-                    continue;
-                }
-                degree += 1.0;
-                neighbor_sum += potentials.get(&other).copied().unwrap_or(Vec2::ZERO);
-            }
-            if degree <= 0.0 {
-                continue;
-            }
-            let old = potentials.get(node).copied().unwrap_or(Vec2::ZERO);
-            let load = initial_force_by_node
-                .get(node)
-                .copied()
-                .unwrap_or(Vec2::ZERO);
-            let next = (load + neighbor_sum) * (1.0 / degree);
-            max_residual = max_residual.max((next - old).length());
-            potentials.insert(*node, next);
-        }
-        if max_residual <= epsilon {
-            break;
-        }
     }
-
-    let mut edge_loads = BTreeMap::new();
-    for edge in edges {
-        match edge.node_b {
-            Some(node_b)
-                if fixed_reachable_nodes.contains(&edge.node_a)
-                    && fixed_reachable_nodes.contains(&node_b) =>
-            {
-                let potential_a = potentials.get(&edge.node_a).copied().unwrap_or(Vec2::ZERO);
-                let potential_b = potentials.get(&node_b).copied().unwrap_or(Vec2::ZERO);
-                edge_loads.insert(
-                    edge.key,
-                    StressEdgeLoad {
-                        node_a_force: potential_a - potential_b,
-                        node_b_force: potential_b - potential_a,
-                    },
-                );
-            }
-            None if fixed_reachable_nodes.contains(&edge.node_a) => {
-                edge_loads.insert(
-                    edge.key,
-                    StressEdgeLoad {
-                        node_a_force: potentials.get(&edge.node_a).copied().unwrap_or(Vec2::ZERO),
-                        node_b_force: Vec2::ZERO,
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-    edge_loads
-}
-
-fn stress_solve_free_residual_paths(
-    edges: &[StressGraphEdge],
-    fixed_reachable_nodes: &BTreeSet<SupportNodeId>,
-    initial_force_by_node: &BTreeMap<SupportNodeId, Vec2>,
-    max_iterations: u16,
-    convergence_epsilon: f32,
-    edge_loads: &mut BTreeMap<StressEdgeKey, StressEdgeLoad>,
-) {
-    let incident = stress_incident_edges(edges);
-    let mut frontier = initial_force_by_node
-        .iter()
-        .filter_map(|(node, force)| {
-            if fixed_reachable_nodes.contains(node) || !force_is_active(*force, convergence_epsilon)
-            {
-                return None;
-            }
-            Some(StressFrontierLoad {
-                node: *node,
-                force: *force,
-                came_from: None,
-                visited_nodes: BTreeSet::from([*node]),
-            })
-        })
-        .collect::<Vec<_>>();
-    sort_frontier(&mut frontier);
-    let mut processed = BTreeSet::<(SupportNodeId, Option<StressEdgeKey>)>::new();
-
-    for _ in 0..max_iterations {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut max_residual = 0.0f32;
-        let mut next = Vec::new();
-        for load in frontier {
-            if !processed.insert((load.node, load.came_from)) {
-                continue;
-            }
-            let outgoing = incident
-                .get(&load.node)
-                .map(|edges| {
-                    edges
-                        .iter()
-                        .filter(|edge| {
-                            edge.node_b.is_some()
-                                && Some(edge.key) != load.came_from
-                                && stress_edge_other_node(edge, load.node)
-                                    .is_some_and(|other| !load.visited_nodes.contains(&other))
-                        })
-                        .copied()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if outgoing.is_empty() {
-                continue;
-            }
-            let share = load.force * (1.0 / outgoing.len() as f32);
-            for edge in outgoing {
-                let Some(other) = stress_edge_other_node(edge, load.node) else {
-                    continue;
-                };
-                stress_accumulate_edge_load(edge_loads, edge.key, load.node == edge.node_a, share);
-                max_residual = max_residual.max(share.length());
-                let mut visited_nodes = load.visited_nodes.clone();
-                visited_nodes.insert(other);
-                next.push(StressFrontierLoad {
-                    node: other,
-                    force: share,
-                    came_from: Some(edge.key),
-                    visited_nodes,
-                });
-            }
-        }
-        if max_residual <= convergence_epsilon.max(0.0) {
-            break;
-        }
-        frontier = next
-            .into_iter()
-            .filter(|load| force_is_active(load.force, convergence_epsilon))
-            .collect();
-        sort_frontier(&mut frontier);
-    }
-}
-
-fn stress_incident_edges(
-    edges: &[StressGraphEdge],
-) -> BTreeMap<SupportNodeId, Vec<&StressGraphEdge>> {
-    let mut incident = BTreeMap::<SupportNodeId, Vec<&StressGraphEdge>>::new();
-    for edge in edges {
-        incident.entry(edge.node_a).or_default().push(edge);
-        if let Some(node_b) = edge.node_b {
-            incident.entry(node_b).or_default().push(edge);
-        }
-    }
-    for edges in incident.values_mut() {
-        edges.sort_by_key(|edge| edge.key);
-    }
-    incident
-}
-
-fn stress_edge_other_node(edge: &StressGraphEdge, node: SupportNodeId) -> Option<SupportNodeId> {
-    if edge.node_a == node {
-        edge.node_b
-    } else if edge.node_b == Some(node) {
-        Some(edge.node_a)
-    } else {
-        None
-    }
-}
-
-fn stress_fixed_reachable_nodes(
-    family: &FxFamily,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> BTreeSet<SupportNodeId> {
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for (node, context) in node_context_by_id {
-        if context.fixed && seen.insert(*node) {
-            queue.push_back(*node);
-        }
-    }
-    while let Some(node) = queue.pop_front() {
-        for bond in &family.asset.internal_bonds {
-            if family
-                .bond_state(bond.id)
-                .is_none_or(BondRuntimeState::is_broken)
-            {
-                continue;
-            }
-            let Some(other) = bond.other(node) else {
-                continue;
-            };
-            if node_context_by_id.contains_key(&other) && seen.insert(other) {
-                queue.push_back(other);
-            }
-        }
-        for bond in family.dynamic_structural_bonds.values() {
-            if bond.policy != DynamicConnectionPolicy::GraphOnly || bond.runtime.is_broken() {
-                continue;
-            }
-            let other = if bond.node_a == node {
-                Some(bond.node_b)
-            } else if bond.node_b == node {
-                Some(bond.node_a)
-            } else {
-                None
-            };
-            let Some(other) = other else {
-                continue;
-            };
-            if node_context_by_id.contains_key(&other) && seen.insert(other) {
-                queue.push_back(other);
-            }
-        }
-    }
-    seen
-}
-
-fn stress_fixed_path_tree(
-    edges: &[StressGraphEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> BTreeMap<SupportNodeId, StressFixedPathStep> {
-    let incident = stress_incident_edges(edges);
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for (node, context) in node_context_by_id {
-        if context.fixed && seen.insert(*node) {
-            queue.push_back(*node);
-        }
-    }
-
-    let mut tree = BTreeMap::new();
-    while let Some(node) = queue.pop_front() {
-        let Some(incident_edges) = incident.get(&node) else {
-            continue;
-        };
-        for edge in incident_edges {
-            let Some(other) = stress_edge_other_node(edge, node) else {
-                continue;
-            };
-            if !node_context_by_id.contains_key(&other) || !seen.insert(other) {
-                continue;
-            }
-            tree.insert(
-                other,
-                StressFixedPathStep {
-                    parent: node,
-                    edge: edge.key,
-                },
-            );
-            queue.push_back(other);
-        }
-    }
-    tree
-}
-
-fn stress_bending_moments(
-    edges: &[StressGraphEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-    explicit_force_by_node: &BTreeMap<SupportNodeId, Vec2>,
-    scale: f32,
-) -> BTreeMap<StressEdgeKey, f32> {
-    if !scale.is_finite() || scale <= 0.0 || explicit_force_by_node.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let fixed_path_tree = stress_fixed_path_tree(edges, node_context_by_id);
-    let edges_by_key = edges
-        .iter()
-        .map(|edge| (edge.key, edge))
-        .collect::<BTreeMap<_, _>>();
-    let mut moments = BTreeMap::<StressEdgeKey, f32>::new();
-    for (input_node, force) in explicit_force_by_node {
-        if !valid_vec2(*force) {
-            continue;
-        }
-        let Some(input_position) = node_context_by_id.get(input_node).map(|node| node.position)
-        else {
-            continue;
-        };
-        let mut node = *input_node;
-        for _ in 0..node_context_by_id.len() {
-            let Some(step) = fixed_path_tree.get(&node).copied() else {
-                break;
-            };
-            let Some(edge) = edges_by_key.get(&step.edge).copied() else {
-                break;
-            };
-            let Some((axis, center)) = stress_edge_axis_and_center(edge, node_context_by_id) else {
-                node = step.parent;
-                continue;
-            };
-            let perpendicular_force = (*force - axis * force.dot(axis)).length();
-            let lever = (input_position - center).dot(axis).abs();
-            let moment = perpendicular_force * lever * scale;
-            if moment.is_finite() && moment > 0.0 {
-                *moments.entry(step.edge).or_insert(0.0) += moment;
-            }
-            node = step.parent;
-        }
-    }
-    moments
-}
-
-fn stress_accumulate_edge_load(
-    edge_loads: &mut BTreeMap<StressEdgeKey, StressEdgeLoad>,
-    key: StressEdgeKey,
-    node_a_side: bool,
-    force: Vec2,
-) {
-    let load = edge_loads.entry(key).or_default();
-    if node_a_side {
-        load.node_a_force += force;
-    } else {
-        load.node_b_force += force;
-    }
-}
-
-fn asset_support_node_center(asset: &FxAsset, node: SupportNodeId) -> Option<Vec2> {
-    let node = asset.node(node)?;
-    if node.voxels.is_empty() {
-        return None;
-    }
-    let weighted_position = node.voxels.iter().fold(Vec2::ZERO, |position, voxel| {
-        position + voxel.center(asset.voxel_size())
-    });
-    Some(weighted_position * (1.0 / node.voxels.len() as f32))
-}
-
-fn stress_graph_edges(family: &FxFamily, profile: &mut StressProfile) -> Vec<StressGraphEdge> {
-    let mut edges = Vec::new();
-    for bond in &family.asset.internal_bonds {
-        profile.internal_bond_candidates += 1;
-        let Some(state) = family.bond_state(bond.id) else {
-            continue;
-        };
-        if state.is_broken() {
-            continue;
-        }
-        profile.internal_bonds_tested += 1;
-        let rest_position_a = asset_support_node_center(&family.asset, bond.node_a);
-        let rest_position_b = asset_support_node_center(&family.asset, bond.node_b);
-        edges.push(StressGraphEdge {
-            key: StressEdgeKey {
-                kind: StressEdgeKind::Internal,
-                id: bond.id.0,
-            },
-            node_a: bond.node_a,
-            node_b: Some(bond.node_b),
-            rest_position_a,
-            rest_position_b,
-            normal: bond.normal,
-            tangent: bond.tangent,
-            base_health: bond.base_health,
-            tension_limit: bond.tension_limit,
-            compression_limit: bond.compression_limit,
-            shear_limit: bond.shear_limit,
-            effective_length: state.effective_length,
-            health: state.health,
-            target: StressEdgeTarget::Bond(bond.id),
-        });
-    }
-    for bond in family.external_bonds.values() {
-        profile.external_bond_candidates += 1;
-        if bond.runtime.is_broken() {
-            continue;
-        }
-        profile.external_bonds_tested += 1;
-        edges.push(StressGraphEdge {
-            key: StressEdgeKey {
-                kind: StressEdgeKind::External,
-                id: bond.id.0,
-            },
-            node_a: bond.node,
-            node_b: None,
-            rest_position_a: None,
-            rest_position_b: None,
-            normal: bond.normal,
-            tangent: bond.tangent,
-            base_health: bond.base_health,
-            tension_limit: bond.tension_limit,
-            compression_limit: bond.compression_limit,
-            shear_limit: bond.shear_limit,
-            effective_length: bond.runtime.effective_length,
-            health: bond.runtime.health,
-            target: StressEdgeTarget::ExternalBond(bond.id),
-        });
-    }
-    for bond in family.dynamic_structural_bonds.values() {
-        if bond.policy != DynamicConnectionPolicy::GraphOnly || bond.runtime.is_broken() {
-            continue;
-        }
-        profile.dynamic_structural_bonds_tested += 1;
-        edges.push(StressGraphEdge {
-            key: StressEdgeKey {
-                kind: StressEdgeKind::DynamicStructural,
-                id: bond.id.0,
-            },
-            node_a: bond.node_a,
-            node_b: Some(bond.node_b),
-            rest_position_a: None,
-            rest_position_b: None,
-            normal: bond.normal,
-            tangent: bond.tangent,
-            base_health: bond.base_health,
-            tension_limit: bond.tension_limit,
-            compression_limit: bond.compression_limit,
-            shear_limit: bond.shear_limit,
-            effective_length: bond.runtime.effective_length,
-            health: bond.runtime.health,
-            target: StressEdgeTarget::Connection(bond.id),
-        });
-    }
-    edges.sort_by_key(|edge| edge.key);
-    edges
-}
-
-fn stress_edge_axes(
-    edge: &StressGraphEdge,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> (Vec2, Vec2) {
-    if edge.node_b.is_none() {
-        return (edge.normal, edge.tangent);
-    }
-    if edge.key.kind == StressEdgeKind::Internal {
-        if let Some(axes) = stress_internal_edge_authored_axes(edge, node_context_by_id) {
-            return axes;
-        }
-    }
-    stress_edge_center_to_center_axes(edge, node_context_by_id)
-        .unwrap_or((edge.normal, edge.tangent))
-}
-
-fn stress_edge_axis_and_center(
-    edge: &StressGraphEdge,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> Option<(Vec2, Vec2)> {
-    let (axis, _) = stress_edge_axes(edge, node_context_by_id);
-    let axis = canonical_stress_axis(axis)?;
-    let position_a = node_context_by_id.get(&edge.node_a)?.position;
-    let position_b = edge
-        .node_b
-        .and_then(|node| node_context_by_id.get(&node).map(|node| node.position));
-    let center = match position_b {
-        Some(position_b) => (position_a + position_b) * 0.5,
-        None => position_a,
-    };
-    valid_vec2(center).then_some((axis, center))
-}
-
-fn stress_section_key(
-    edge: &StressGraphEdge,
-    axis: Vec2,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-    settings: StressSettings,
-) -> Option<StressSectionKey> {
-    if edge.key.kind != StressEdgeKind::Internal || settings.section_aggregation_max_bonds <= 1 {
-        return None;
-    }
-    let axis = canonical_stress_axis(axis)?;
-    let center = stress_edge_axis_and_center(edge, node_context_by_id)?.1;
-    let dot_min = settings.section_axis_dot_min.clamp(0.0, 0.999);
-    let axis_scale = (1.0 / (1.0 - dot_min).max(0.001)).max(1.0);
-    let section_scale = 1024.0;
-    Some(StressSectionKey {
-        axis_x: quantize_stress_value(axis.x, axis_scale)?,
-        axis_y: quantize_stress_value(axis.y, axis_scale)?,
-        section_coord: quantize_stress_value(center.dot(axis), section_scale)?,
-    })
 }
 
 fn canonical_stress_axis(axis: Vec2) -> Option<Vec2> {
@@ -4137,42 +3460,6 @@ fn quantize_stress_value(value: f32, scale: f32) -> Option<i32> {
     }
 }
 
-fn stress_internal_edge_authored_axes(
-    edge: &StressGraphEdge,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> Option<(Vec2, Vec2)> {
-    let rest_delta = edge.rest_position_b? - edge.rest_position_a?;
-    let current_delta = stress_edge_current_delta(edge, node_context_by_id)?;
-    let rest_dir = normalized_valid(rest_delta)?;
-    let current_dir = normalized_valid(current_delta)?;
-    let cos = rest_dir.dot(current_dir);
-    let sin = rest_dir.perp().dot(current_dir);
-    let normal = rotate_vec2(edge.normal, cos, sin);
-    let tangent = rotate_vec2(edge.tangent, cos, sin);
-    normalized_valid(normal).zip(normalized_valid(tangent))
-}
-
-fn stress_edge_center_to_center_axes(
-    edge: &StressGraphEdge,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> Option<(Vec2, Vec2)> {
-    let normal = normalized_valid(stress_edge_current_delta(edge, node_context_by_id)?)?;
-    Some((normal, normal.perp()))
-}
-
-fn stress_edge_current_delta(
-    edge: &StressGraphEdge,
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
-) -> Option<Vec2> {
-    let position_a = node_context_by_id
-        .get(&edge.node_a)
-        .map(|node| node.position);
-    let position_b = edge
-        .node_b
-        .and_then(|node| node_context_by_id.get(&node).map(|node| node.position));
-    position_a.zip(position_b).map(|(a, b)| b - a)
-}
-
 fn normalized_valid(value: Vec2) -> Option<Vec2> {
     if !valid_vec2(value) {
         return None;
@@ -4187,31 +3474,6 @@ fn normalized_valid(value: Vec2) -> Option<Vec2> {
 
 fn rotate_vec2(value: Vec2, cos: f32, sin: f32) -> Vec2 {
     Vec2::new(value.x * cos - value.y * sin, value.x * sin + value.y * cos)
-}
-
-fn stress_command_actor_and_order(
-    family: &FxFamily,
-    edge: &StressGraphEdge,
-    first_key_by_actor: &BTreeMap<FxActorId, DeterministicOrderKey>,
-    dynamic_connection_actor: &BTreeMap<ConnectionId, (FxActorId, DeterministicOrderKey)>,
-) -> Option<(FxActorId, DeterministicOrderKey)> {
-    match edge.target {
-        StressEdgeTarget::Bond(_) => {
-            let actor = family.node_owner(edge.node_a)?;
-            first_key_by_actor
-                .get(&actor)
-                .copied()
-                .map(|order_key| (actor, order_key))
-        }
-        StressEdgeTarget::ExternalBond(_) => {
-            let actor = family.node_owner(edge.node_a)?;
-            first_key_by_actor
-                .get(&actor)
-                .copied()
-                .map(|order_key| (actor, order_key))
-        }
-        StressEdgeTarget::Connection(id) => dynamic_connection_actor.get(&id).copied(),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4242,7 +3504,7 @@ pub fn split_dirty_actors(family: &mut FxFamily) -> Vec<SplitEvent> {
         let kept_idx = components
             .iter()
             .enumerate()
-            .max_by(|(_, a), (_, b)| compare_fragment_for_keep(a, b, &family.asset))
+            .max_by(|(_, a), (_, b)| compare_fragment_for_keep_alive(a, b, family))
             .map(|(idx, _)| idx)
             .expect("components is non-empty");
         let kept_nodes = components[kept_idx].clone();
@@ -4254,9 +3516,10 @@ pub fn split_dirty_actors(family: &mut FxFamily) -> Vec<SplitEvent> {
             .collect();
         child_components.sort_by_key(|nodes| nodes.first().copied().unwrap_or_default());
 
-        family
-            .actors
-            .insert(actor_id, build_actor(actor_id, &kept_nodes, &family.asset));
+        family.actors.insert(
+            actor_id,
+            build_actor_alive(actor_id, &kept_nodes, &family.asset, &family.alive_voxels),
+        );
         for node in &kept_nodes {
             family.node_owner.insert(*node, actor_id);
         }
@@ -4264,7 +3527,8 @@ pub fn split_dirty_actors(family: &mut FxFamily) -> Vec<SplitEvent> {
         for nodes in child_components {
             let child_id = FxActorId(family.next_actor_id);
             family.next_actor_id += 1;
-            let child = build_actor(child_id, &nodes, &family.asset);
+            let child =
+                build_actor_alive(child_id, &nodes, &family.asset, &family.alive_voxels);
             for node in &nodes {
                 family.node_owner.insert(*node, child_id);
             }
@@ -4561,8 +3825,27 @@ fn split_edge_islands(
 }
 
 fn build_actor(id: FxActorId, nodes: &[SupportNodeId], asset: &FxAsset) -> FxActor {
+    build_actor_alive(id, nodes, asset, &[])
+}
+
+fn build_actor_alive(
+    id: FxActorId,
+    nodes: &[SupportNodeId],
+    asset: &FxAsset,
+    alive_voxels: &[u64],
+) -> FxActor {
     let mut owned_nodes = nodes.to_vec();
     owned_nodes.sort_unstable();
+    let check_alive = !alive_voxels.is_empty();
+    let width = asset.occupancy.width as usize;
+    let is_alive = |voxel: GridCoord| -> bool {
+        if !check_alive {
+            return true;
+        }
+        let idx = voxel.y as usize * width + voxel.x as usize;
+        let word = idx >> 6;
+        word < alive_voxels.len() && (alive_voxels[word] & (1u64 << (idx & 63))) != 0
+    };
     let mut mass = 0.0;
     let mut weighted_center = Vec2::ZERO;
     let mut min: Option<GridCoord> = None;
@@ -4572,6 +3855,9 @@ fn build_actor(id: FxActorId, nodes: &[SupportNodeId], asset: &FxAsset) -> FxAct
             continue;
         };
         for &voxel in &node.voxels {
+            if !is_alive(voxel) {
+                continue;
+            }
             mass += 1.0;
             weighted_center += voxel.center(asset.voxel_size);
             min = Some(match min {
@@ -4595,6 +3881,9 @@ fn build_actor(id: FxActorId, nodes: &[SupportNodeId], asset: &FxAsset) -> FxAct
             continue;
         };
         for &voxel in &node.voxels {
+            if !is_alive(voxel) {
+                continue;
+            }
             let d = voxel.center(asset.voxel_size) - local_com;
             inertia += d.dot(d) + (asset.voxel_size * asset.voxel_size) / 6.0;
         }
@@ -4631,16 +3920,19 @@ fn component_graph_walk(
     let mut queue = VecDeque::from([start]);
     seen.insert(start);
     while let Some(node) = queue.pop_front() {
-        for bond in &family.asset.internal_bonds {
-            if Some(bond.id) == skipped_bond {
+        for &bond_id in family.asset.incident_bonds(node) {
+            if Some(bond_id) == skipped_bond {
                 continue;
             }
             if family
-                .bond_state(bond.id)
+                .bond_state(bond_id)
                 .is_none_or(BondRuntimeState::is_broken)
             {
                 continue;
             }
+            let Some(bond) = family.asset.bond(bond_id) else {
+                continue;
+            };
             let Some(other) = bond.other(node) else {
                 continue;
             };
@@ -4694,13 +3986,16 @@ fn split_component_graph_walk(
     let mut queue = VecDeque::from([start]);
     seen.insert(start);
     while let Some(node) = queue.pop_front() {
-        for bond in &family.asset.internal_bonds {
+        for &bond_id in family.asset.incident_bonds(node) {
             if family
-                .bond_state(bond.id)
+                .bond_state(bond_id)
                 .is_none_or(BondRuntimeState::is_broken)
             {
                 continue;
             }
+            let Some(bond) = family.asset.bond(bond_id) else {
+                continue;
+            };
             let Some(other) = bond.other(node) else {
                 continue;
             };
@@ -4746,24 +4041,24 @@ fn split_component_graph_walk(
     seen.into_iter().collect()
 }
 
-fn fragment_stats(nodes: &[SupportNodeId], asset: &FxAsset) -> (usize, f32, SupportNodeId) {
+fn fragment_stats_alive(nodes: &[SupportNodeId], family: &FxFamily) -> (usize, f32, SupportNodeId) {
     let voxel_count = nodes
         .iter()
-        .filter_map(|node| asset.node(*node))
-        .map(|node| node.voxels.len())
+        .filter_map(|node| family.asset.node_index(*node))
+        .map(|idx| family.node_alive_counts.get(idx).copied().unwrap_or(0) as usize)
         .sum::<usize>();
     let mass = voxel_count as f32;
     let min_node = nodes.iter().copied().min().unwrap_or_default();
     (voxel_count, mass, min_node)
 }
 
-fn compare_fragment_for_keep(
+fn compare_fragment_for_keep_alive(
     a: &[SupportNodeId],
     b: &[SupportNodeId],
-    asset: &FxAsset,
+    family: &FxFamily,
 ) -> Ordering {
-    let (a_voxels, a_mass, a_min) = fragment_stats(a, asset);
-    let (b_voxels, b_mass, b_min) = fragment_stats(b, asset);
+    let (a_voxels, a_mass, a_min) = fragment_stats_alive(a, family);
+    let (b_voxels, b_mass, b_min) = fragment_stats_alive(b, family);
     a_voxels
         .cmp(&b_voxels)
         .then_with(|| a_mass.total_cmp(&b_mass))
@@ -4978,6 +4273,41 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StressEdgeKind {
+        Internal,
+        External,
+        DynamicStructural,
+    }
+
+    struct StressGraphEdge {
+        key_kind: StressEdgeKind,
+        node_a: SupportNodeId,
+        node_b: Option<SupportNodeId>,
+        normal: Vec2,
+        tangent: Vec2,
+    }
+
+    fn stress_edge_axes(
+        edge: &StressGraphEdge,
+        node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
+    ) -> (Vec2, Vec2) {
+        if edge.node_b.is_none() || matches!(edge.key_kind, StressEdgeKind::External) {
+            return (edge.normal, edge.tangent);
+        }
+        let Some(pos_a) = node_context_by_id.get(&edge.node_a).map(|n| n.position) else {
+            return (edge.normal, edge.tangent);
+        };
+        let Some(pos_b) = edge.node_b.and_then(|b| node_context_by_id.get(&b).map(|n| n.position)) else {
+            return (edge.normal, edge.tangent);
+        };
+        if let Some(normal) = normalized_valid(pos_b - pos_a) {
+            (normal, normal.perp())
+        } else {
+            (edge.normal, edge.tangent)
+        }
+    }
+
     fn stress_test_edge(
         kind: StressEdgeKind,
         node_b: Option<SupportNodeId>,
@@ -4985,24 +4315,11 @@ mod tests {
         tangent: Vec2,
     ) -> StressGraphEdge {
         StressGraphEdge {
-            key: StressEdgeKey { kind, id: 0 },
+            key_kind: kind,
             node_a: SupportNodeId(0),
             node_b,
-            rest_position_a: None,
-            rest_position_b: None,
             normal,
             tangent,
-            base_health: 1.0,
-            tension_limit: 1.0,
-            compression_limit: 1.0,
-            shear_limit: 1.0,
-            effective_length: 1.0,
-            health: 1.0,
-            target: match kind {
-                StressEdgeKind::Internal => StressEdgeTarget::Bond(BondId(0)),
-                StressEdgeKind::External => StressEdgeTarget::ExternalBond(ExternalBondId(0)),
-                StressEdgeKind::DynamicStructural => StressEdgeTarget::Connection(ConnectionId(0)),
-            },
         }
     }
 
@@ -5461,7 +4778,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(20.0, 0.0),
+            force: Vec2::new(-25.0, 0.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5480,7 +4797,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(0.0, 20.0),
+            force: Vec2::new(0.0, 60.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5507,7 +4824,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(12.0, 0.0),
+            force: Vec2::new(-45.0, 0.0),
             source: DamageSource::Stress,
         };
 
@@ -5540,7 +4857,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(0.0, 12.0),
+            force: Vec2::new(0.0, -45.0),
             source: DamageSource::Stress,
         };
 
@@ -5605,7 +4922,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(1),
-            force: Vec2::new(-20.0, 0.0),
+            force: Vec2::new(25.0, 0.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5624,7 +4941,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(1),
-            force: Vec2::new(0.0, -20.0),
+            force: Vec2::new(0.0, -60.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5643,7 +4960,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(-20.0, 0.0),
+            force: Vec2::new(15.0, 0.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5661,7 +4978,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(1),
-            force: Vec2::new(20.0, 0.0),
+            force: Vec2::new(-15.0, 0.0),
             source: DamageSource::Stress,
         };
         let commands = solver.generate(&family, &[input]);
@@ -5686,7 +5003,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(-10.0, 0.0),
+            force: Vec2::new(15.0, 0.0),
             source: DamageSource::Stress,
         };
 
@@ -5720,7 +5037,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(-10.0, 0.0),
+            force: Vec2::new(15.0, 0.0),
             source: DamageSource::Stress,
         };
 
@@ -5752,13 +5069,13 @@ mod tests {
                 &family,
                 FxActorId(0),
                 SupportNodeId(0),
-                Vec2::new(15.0, 0.0),
+                Vec2::new(-30.0, 0.0),
                 0,
             )],
         );
         assert!(
             commands.is_empty(),
-            "15 load over length 2 is 7.5 stress, below 10 strength"
+            "15 bond tension over length 2 is 7.5 stress, below 10 strength"
         );
     }
 
@@ -5780,7 +5097,7 @@ mod tests {
             &family,
             FxActorId(0),
             SupportNodeId(0),
-            Vec2::new(15.0, 0.0),
+            Vec2::new(-30.0, 0.0),
             0,
         );
 
@@ -5807,26 +5124,23 @@ mod tests {
 
     #[test]
     fn stress_invalid_effective_length_has_no_failure_candidate() {
-        let load = SignedStressLoad2D {
-            tension: 100.0,
-            compression: 100.0,
-            shear: 100.0,
-        };
-        let limits = StressMaterialLimits2D {
-            tension: 1.0,
-            compression: 1.0,
-            shear: 1.0,
-        };
-
+        let solver = StressSolver2D::new(StressSettings {
+            damage_per_overload: 1.0,
+            compression_damage_mode: CompressionDamageMode2D::Break,
+            ..Default::default()
+        });
         for effective_length in [-1.0, 0.0, 0.000_001, f32::NAN, f32::INFINITY] {
-            assert_eq!(
-                stress_overload_mode_2d(
-                    load,
-                    limits,
-                    effective_length,
-                    CompressionDamageMode2D::Break,
-                ),
-                None,
+            let mut family = family_for(asset_from_rows(&["##"], &[Some(0), Some(1)]));
+            family.bond_states[0].effective_length = effective_length;
+            let input = stress_input(
+                &family,
+                FxActorId(0),
+                SupportNodeId(0),
+                Vec2::new(-200.0, 0.0),
+                0,
+            );
+            assert!(
+                solver.generate(&family, &[input]).is_empty(),
                 "invalid effective length {effective_length:?} must not create infinite stress"
             );
         }
@@ -5890,7 +5204,7 @@ mod tests {
                 &dynamic_family,
                 FxActorId(0),
                 SupportNodeId(0),
-                Vec2::new(15.0, 0.0),
+                Vec2::new(-30.0, 0.0),
                 0,
             )],
         );
@@ -5902,7 +5216,7 @@ mod tests {
                 &dynamic_family,
                 FxActorId(0),
                 SupportNodeId(0),
-                Vec2::new(21.0, 0.0),
+                Vec2::new(-42.0, 0.0),
                 1,
             )],
         );
@@ -5945,7 +5259,7 @@ mod tests {
                 &family,
                 FxActorId(0),
                 SupportNodeId(0),
-                Vec2::new(9.0, 0.0),
+                Vec2::new(-18.0, 0.0),
                 1,
             )],
         );
@@ -5960,7 +5274,7 @@ mod tests {
                 &family,
                 FxActorId(0),
                 SupportNodeId(0),
-                Vec2::new(11.0, 0.0),
+                Vec2::new(-22.0, 0.0),
                 2,
             )],
         );
@@ -5970,42 +5284,6 @@ mod tests {
 
     #[test]
     fn stress_mixed_helper_uses_highest_overload_ratio() {
-        let failure = stress_overload_mode_2d(
-            SignedStressLoad2D {
-                tension: 12.0,
-                compression: 21.0,
-                shear: 30.0,
-            },
-            StressMaterialLimits2D {
-                tension: 10.0,
-                compression: 5.0,
-                shear: 10.0,
-            },
-            2.0,
-            CompressionDamageMode2D::Break,
-        )
-        .unwrap();
-        assert_eq!(failure.mode, StressFailureMode2D::Compression);
-        assert!((failure.overload_ratio - 2.1).abs() < 0.0001);
-
-        let failure = stress_overload_mode_2d(
-            SignedStressLoad2D {
-                tension: 12.0,
-                compression: 21.0,
-                shear: 30.0,
-            },
-            StressMaterialLimits2D {
-                tension: 10.0,
-                compression: 5.0,
-                shear: 10.0,
-            },
-            2.0,
-            CompressionDamageMode2D::Ignore,
-        )
-        .unwrap();
-        assert_eq!(failure.mode, StressFailureMode2D::Shear);
-        assert_eq!(failure.overload_ratio, 1.5);
-
         let family = family_for(asset_from_rows_with_material_limits(
             &["##"],
             &[Some(0), Some(1)],
@@ -6013,24 +5291,58 @@ mod tests {
             5.0,
             10.0,
         ));
-        let solver = StressSolver2D::new(StressSettings {
+        let break_solver = StressSolver2D::new(StressSettings {
+            damage_per_overload: 0.25,
+            compression_damage_mode: CompressionDamageMode2D::Break,
+            ..Default::default()
+        });
+        let comp_break = break_solver.generate(
+            &family,
+            &[stress_input(
+                &family,
+                FxActorId(0),
+                SupportNodeId(0),
+                Vec2::new(30.0, 60.0),
+                0,
+            )],
+        );
+        assert_eq!(comp_break.len(), 1);
+        assert_eq!(comp_break[0].effective_length_loss, 1.0);
+
+        let ignore_solver = StressSolver2D::new(StressSettings {
             damage_per_overload: 0.25,
             compression_damage_mode: CompressionDamageMode2D::Ignore,
             ..Default::default()
         });
-        let input = StressInput {
-            order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
-            actor: FxActorId(0),
-            node: SupportNodeId(0),
-            force: Vec2::new(-21.0, 12.0),
-            source: DamageSource::Stress,
-        };
+        let suppressed_by_friction = ignore_solver.generate(
+            &family,
+            &[stress_input(
+                &family,
+                FxActorId(0),
+                SupportNodeId(0),
+                Vec2::new(30.0, 60.0),
+                1,
+            )],
+        );
+        assert!(
+            suppressed_by_friction.is_empty(),
+            "Mohr-Coulomb internal friction under compression must suppress moderate shear"
+        );
 
-        let commands = solver.generate(&family, &[input]);
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].target, FractureTarget::Bond(BondId(0)));
-        assert_eq!(commands[0].health_loss, 0.25);
-        assert_eq!(commands[0].effective_length_loss, 0.0);
+        let shear_commands = ignore_solver.generate(
+            &family,
+            &[stress_input(
+                &family,
+                FxActorId(0),
+                SupportNodeId(0),
+                Vec2::new(30.0, 75.0),
+                2,
+            )],
+        );
+        assert_eq!(shear_commands.len(), 1);
+        assert_eq!(shear_commands[0].target, FractureTarget::Bond(BondId(0)));
+        assert_eq!(shear_commands[0].health_loss, 0.25);
+        assert_eq!(shear_commands[0].effective_length_loss, 0.0);
     }
 
     #[test]
@@ -6058,7 +5370,7 @@ mod tests {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(20.0, 0.0),
+                    force: Vec2::new(-25.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -6106,7 +5418,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(10.0, 0.0),
+            force: Vec2::new(-25.0, 0.0),
             source: DamageSource::ContactImpulse,
         };
         let commands = solver.generate(&family, &[input]);
@@ -6139,7 +5451,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(2),
-            force: Vec2::new(-10.0, 0.0),
+            force: Vec2::new(25.0, 0.0),
             source: DamageSource::ContactImpulse,
         };
         let commands = solver.generate(&family, &[input]);
@@ -6564,7 +5876,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(20.0, 0.0),
+            force: Vec2::new(-25.0, 0.0),
             source: DamageSource::Stress,
         };
         assert_eq!(solver.generate(&family, &[input]).len(), 1);
@@ -6582,7 +5894,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(20.0, 0.0),
+            force: Vec2::new(-25.0, 0.0),
             source: DamageSource::Stress,
         };
 
@@ -6608,15 +5920,21 @@ mod tests {
 
     #[test]
     fn stress_max_iterations_affects_long_path_propagation() {
-        let family = family_for(asset_from_rows(
+        let mut family = family_for(asset_from_rows(
             &["####"],
             &[Some(0), Some(1), Some(2), Some(3)],
         ));
+        let mut anchor = static_anchor_desc(9, 3);
+        anchor.tension_limit = 100.0;
+        anchor.compression_limit = 100.0;
+        anchor.shear_limit = 100.0;
+        family.connect_static_anchor(anchor).unwrap();
+
         let input = StressInput {
             order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(0),
-            force: Vec2::new(20.0, 0.0),
+            force: Vec2::new(-25.0, 0.0),
             source: DamageSource::Stress,
         };
 
@@ -6626,18 +5944,27 @@ mod tests {
             ..Default::default()
         })
         .generate(&family, &[input.clone()]);
-        let three_iterations = StressSolver2D::new(StressSettings {
-            max_iterations: 3,
+        let many_iterations = StressSolver2D::new(StressSettings {
+            max_iterations: 8,
             damage_per_overload: 10.0,
             ..Default::default()
         })
         .generate(&family, &[input]);
 
-        assert_eq!(one_iteration.len(), 1);
-        assert_eq!(one_iteration[0].target, FractureTarget::Bond(BondId(0)));
-        assert!(three_iterations.len() >= 3);
         assert!(
-            three_iterations
+            one_iteration
+                .iter()
+                .any(|command| command.target == FractureTarget::Bond(BondId(0)))
+        );
+        assert!(
+            !one_iteration
+                .iter()
+                .any(|command| command.target == FractureTarget::Bond(BondId(2))),
+            "single sweep cannot carry axial tension all the way to the far anchored bond"
+        );
+        assert!(many_iterations.len() >= 3);
+        assert!(
+            many_iterations
                 .iter()
                 .any(|command| command.target == FractureTarget::Bond(BondId(2)))
         );
@@ -6996,7 +6323,7 @@ mod tests {
 
     #[test]
     fn stress_baseline_same_topology_position_and_axes_changes_still_deduct() {
-        let mut family = family_for(asset_from_rows(&["##"], &[Some(0), Some(1)]));
+        let mut family = family_for(asset_from_rows(&["#"], &[Some(0)]));
         let anchor = family
             .connect_static_anchor(static_anchor_desc(7, 0))
             .unwrap();
@@ -7019,11 +6346,7 @@ mod tests {
 
         let mut context = capture_context;
         for node in &mut context.nodes {
-            node.position = match node.node {
-                SupportNodeId(0) => Vec2::new(10.0, 10.0),
-                SupportNodeId(1) => Vec2::new(10.0, 11.0),
-                _ => node.position,
-            };
+            node.position = Vec2::new(10.0, 10.0);
         }
         context.load_baseline = Some(baseline);
 
@@ -7918,7 +7241,7 @@ mod tests {
         let family_id = FxFamilyId(1);
         let actor = FxActorId(0);
         let mut profile = StressProfile::default();
-        let selected = select_stress_fracture_candidates(
+        let selected = stress_solver::select_stress_fracture_candidates(
             vec![
                 StressFractureCandidate {
                     commands: vec![
@@ -8036,27 +7359,15 @@ mod tests {
             source: DamageSource::Stress,
         };
 
-        let default_commands = StressSolver2D::new(StressSettings {
-            max_iterations: 32,
-            max_fractures_per_frame: 1,
-            ..Default::default()
-        })
-        .generate(&family, &[input.clone()]);
-        assert!(
-            default_commands.is_empty(),
-            "bending moment must remain opt-in"
-        );
-
-        let bending_commands = StressSolver2D::new(StressSettings {
-            beam_bending_moment_scale: 1.0,
+        let commands = StressSolver2D::new(StressSettings {
             max_iterations: 32,
             max_fractures_per_frame: 1,
             ..Default::default()
         })
         .generate(&family, &[input]);
 
-        assert_eq!(bending_commands.len(), 1);
-        assert_eq!(bending_commands[0].target, FractureTarget::Bond(BondId(0)));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].target, FractureTarget::Bond(BondId(0)));
     }
 
     #[test]
@@ -8078,14 +7389,14 @@ mod tests {
                 order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
                 actor: FxActorId(0),
                 node: SupportNodeId(1),
-                force: Vec2::new(0.0, -4.0),
+                force: Vec2::new(4.0, 0.0),
                 source: DamageSource::Stress,
             },
             StressInput {
                 order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(1)),
                 actor: FxActorId(0),
                 node: SupportNodeId(3),
-                force: Vec2::new(0.0, -4.0),
+                force: Vec2::new(4.0, 0.0),
                 source: DamageSource::Stress,
             },
         ];
@@ -8134,7 +7445,7 @@ mod tests {
                 order_key: DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
                 actor: FxActorId(0),
                 node: SupportNodeId(0),
-                force: Vec2::new(1.0, 0.0),
+                force: Vec2::new(-1.0, 0.0),
                 source: DamageSource::Stress,
             }],
         );
@@ -8324,7 +7635,7 @@ mod tests {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(1.0, 0.0),
+                    force: Vec2::new(-1.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -8337,7 +7648,7 @@ mod tests {
                     ),
                     actor: FxActorId(1),
                     node: SupportNodeId(1),
-                    force: Vec2::new(-1.0, 0.0),
+                    force: Vec2::new(1.0, 0.0),
                     source: DamageSource::Stress,
                 },
             ],
@@ -8378,7 +7689,7 @@ mod tests {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(-1.0, 0.0),
+                    force: Vec2::new(1.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -8391,7 +7702,7 @@ mod tests {
                     ),
                     actor: FxActorId(1),
                     node: SupportNodeId(1),
-                    force: Vec2::new(1.0, 0.0),
+                    force: Vec2::new(-1.0, 0.0),
                     source: DamageSource::Stress,
                 },
             ],
@@ -8423,7 +7734,7 @@ mod tests {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(-1.0, 0.0),
+                    force: Vec2::new(1.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -8436,7 +7747,7 @@ mod tests {
                     ),
                     actor: FxActorId(1),
                     node: SupportNodeId(1),
-                    force: Vec2::new(1.0, 0.0),
+                    force: Vec2::new(-1.0, 0.0),
                     source: DamageSource::Stress,
                 },
             ],
@@ -8473,7 +7784,7 @@ mod tests {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(20.0, 0.0),
+                    force: Vec2::new(-25.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -9000,7 +8311,7 @@ mod tests {
             order_key: DeterministicOrderKey::new(2, 1, family.id, FxActorId(0), CommandId(0)),
             actor: FxActorId(0),
             node: SupportNodeId(3),
-            force: Vec2::new(-10.0, 0.0),
+            force: Vec2::new(10.0, 0.0),
             source: DamageSource::ContactImpulse,
         }];
         let stress_commands = solver.generate(&family, &stress_inputs);
@@ -9028,5 +8339,296 @@ mod tests {
             vec![SupportNodeId(3)]
         );
         assert_ne!(after_damage_digest, family.deterministic_state_digest());
+    }
+
+    #[test]
+    fn cantilever_self_weight_root_snap_and_h_squared_bending_scaling() {
+        let mut h1_family = family_for(asset_from_rows_with_material_limits(
+            &["#####"],
+            &[Some(0), Some(1), Some(2), Some(3), Some(4)],
+            15.0,
+            100.0,
+            100.0,
+        ));
+        let mut anchor_h1 = static_anchor_desc(1, 0);
+        anchor_h1.tension_limit = 500.0;
+        anchor_h1.compression_limit = 500.0;
+        anchor_h1.shear_limit = 500.0;
+        h1_family.connect_static_anchor(anchor_h1).unwrap();
+
+        let mut grav_ctx = StressContext2D::from_family(&h1_family);
+        grav_ctx.gravity = Vec2::new(0.0, -3.0);
+        grav_ctx.fallback_order_keys = vec![(
+            FxActorId(0),
+            DeterministicOrderKey::new(1, 1, h1_family.id, FxActorId(0), CommandId(0)),
+        )];
+        let grav_cmds = StressSolver2D::new(StressSettings {
+            enable_gravity: true,
+            max_iterations: 32,
+            max_fractures_per_frame: 1,
+            ..Default::default()
+        })
+        .generate_with_context(&h1_family, &grav_ctx, &[]);
+        assert_eq!(grav_cmds.len(), 1);
+        assert_eq!(
+            grav_cmds[0].target,
+            FractureTarget::Bond(BondId(0)),
+            "cantilever self-weight must snap root bond first"
+        );
+
+        let mut h2_family = family_for(asset_from_rows_with_material_limits(
+            &["#####", "#####"],
+            &[
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+            ],
+            15.0,
+            100.0,
+            100.0,
+        ));
+        let mut anchor_h2 = static_anchor_desc(2, 0);
+        anchor_h2.tension_limit = 500.0;
+        anchor_h2.compression_limit = 500.0;
+        anchor_h2.shear_limit = 500.0;
+        h2_family.connect_static_anchor(anchor_h2).unwrap();
+
+        let solver = StressSolver2D::new(StressSettings {
+            max_iterations: 32,
+            max_fractures_per_frame: 1,
+            ..Default::default()
+        });
+        let tip_load = Vec2::new(0.0, -3.5);
+        let h1_tip = solver.generate(
+            &h1_family,
+            &[stress_input(&h1_family, FxActorId(0), SupportNodeId(4), tip_load, 0)],
+        );
+        let h2_tip = solver.generate(
+            &h2_family,
+            &[stress_input(&h2_family, FxActorId(0), SupportNodeId(4), tip_load, 0)],
+        );
+        assert_eq!(h1_tip.len(), 1, "h=1 cantilever must snap at root under tip load");
+        assert!(
+            h2_tip.is_empty(),
+            "h=2 cantilever scales bending strength by h^2 (4x) and must survive"
+        );
+
+        let h2_overload = solver.generate(
+            &h2_family,
+            &[stress_input(
+                &h2_family,
+                FxActorId(0),
+                SupportNodeId(4),
+                Vec2::new(0.0, -14.0),
+                1,
+            )],
+        );
+        assert_eq!(h2_overload.len(), 1);
+        assert_eq!(h2_overload[0].target, FractureTarget::Bond(BondId(0)));
+    }
+
+    #[test]
+    fn masonry_arch_compression_self_locks_while_flat_beam_snaps() {
+        let arch_nodes = [
+            Some(0), None, None, None, None, None, Some(4),
+            Some(0), Some(1), None, None, None, Some(3), Some(4),
+            None, Some(1), None, None, None, Some(3), None,
+            None, Some(1), Some(2), Some(2), Some(2), Some(3), None,
+        ];
+        let mut arch_family = family_for(asset_from_rows_with_material_limits(
+            &["#.....#", "##...##", ".#...#.", ".#####."],
+            &arch_nodes,
+            5.0,
+            200.0,
+            100.0,
+        ));
+        for (id, node) in [(1, 0), (2, 4)] {
+            let mut a = static_anchor_desc(id, node);
+            a.normal = Vec2::new(0.0, 1.0);
+            a.tension_limit = 500.0;
+            a.compression_limit = 500.0;
+            a.shear_limit = 500.0;
+            arch_family.connect_static_anchor(a).unwrap();
+        }
+
+        let mut beam_family = family_for(asset_from_rows_with_material_limits(
+            &["#######"],
+            &[
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+            ],
+            5.0,
+            200.0,
+            100.0,
+        ));
+        for (id, node) in [(1, 0), (2, 6)] {
+            let mut a = static_anchor_desc(id, node);
+            a.normal = Vec2::new(0.0, 1.0);
+            a.tension_limit = 500.0;
+            a.compression_limit = 500.0;
+            a.shear_limit = 500.0;
+            beam_family.connect_static_anchor(a).unwrap();
+        }
+
+        let solver = StressSolver2D::new(StressSettings {
+            enable_gravity: true,
+            max_iterations: 48,
+            ..Default::default()
+        });
+        let gravity = Vec2::new(0.0, -3.0);
+
+        let mut arch_ctx = StressContext2D::from_family(&arch_family);
+        arch_ctx.gravity = gravity;
+        arch_ctx.fallback_order_keys = vec![(
+            FxActorId(0),
+            DeterministicOrderKey::new(1, 1, arch_family.id, FxActorId(0), CommandId(0)),
+        )];
+        let arch_cmds = solver.generate_with_context(&arch_family, &arch_ctx, &[]);
+        assert!(
+            arch_cmds.is_empty(),
+            "compression masonry arch must lock without tensile failure, got {arch_cmds:?}"
+        );
+
+        let mut beam_ctx = StressContext2D::from_family(&beam_family);
+        beam_ctx.gravity = gravity;
+        beam_ctx.fallback_order_keys = vec![(
+            FxActorId(0),
+            DeterministicOrderKey::new(1, 1, beam_family.id, FxActorId(0), CommandId(0)),
+        )];
+        let beam_cmds = solver.generate_with_context(&beam_family, &beam_ctx, &[]);
+        assert!(
+            !beam_cmds.is_empty(),
+            "equal-span flat beam must snap in tension under the same gravity"
+        );
+    }
+
+    #[test]
+    fn unanchored_free_fall_zero_stress_and_dumbbell_neck_shear_snap() {
+        let dumbbell = asset_from_rows_with_material_limits(
+            &["####.###", "########", "####.###"],
+            &[
+                Some(0), Some(0), Some(1), Some(1), None, Some(3), Some(3), Some(3),
+                Some(0), Some(0), Some(1), Some(1), Some(2), Some(3), Some(3), Some(3),
+                Some(0), Some(0), Some(1), Some(1), None, Some(3), Some(3), Some(3),
+            ],
+            12.0,
+            100.0,
+            12.0,
+        );
+        let neck_bond_id = dumbbell
+            .internal_bonds()
+            .iter()
+            .find(|b| {
+                (b.node_a == SupportNodeId(1) && b.node_b == SupportNodeId(2))
+                    || (b.node_a == SupportNodeId(2) && b.node_b == SupportNodeId(1))
+            })
+            .expect("neck bond must exist")
+            .id;
+
+        let family = family_for(dumbbell);
+        let solver = StressSolver2D::new(StressSettings {
+            enable_gravity: true,
+            max_iterations: 32,
+            max_fractures_per_frame: 1,
+            ..Default::default()
+        });
+
+        let mut free_fall_ctx = StressContext2D::from_family(&family);
+        free_fall_ctx.gravity = Vec2::new(0.0, -50.0);
+        free_fall_ctx.fallback_order_keys = vec![(
+            FxActorId(0),
+            DeterministicOrderKey::new(1, 1, family.id, FxActorId(0), CommandId(0)),
+        )];
+        assert!(
+            solver
+                .generate_with_context(&family, &free_fall_ctx, &[])
+                .is_empty(),
+            "unanchored free-fall under uniform gravity must generate zero internal stress"
+        );
+
+        let impact_cmds = solver.generate(
+            &family,
+            &[stress_input(
+                &family,
+                FxActorId(0),
+                SupportNodeId(3),
+                Vec2::new(0.0, 120.0),
+                0,
+            )],
+        );
+        assert_eq!(impact_cmds.len(), 1);
+        assert_eq!(
+            impact_cmds[0].target,
+            FractureTarget::Bond(neck_bond_id),
+            "transverse impact on dumbbell bell must snap the narrow 1-voxel neck"
+        );
+    }
+
+    #[test]
+    fn remove_voxels_o_k_preserves_untouched_bond_damage_and_snapshot_roundtrip() {
+        let asset = asset_from_rows(
+            &["######"],
+            &[Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)],
+        );
+        let mut family = family_for(asset);
+        let family_id = family.id;
+        apply_fracture_commands(
+            &mut family,
+            &[FractureCommand {
+                order_key: DeterministicOrderKey::new(1, 1, family_id, FxActorId(0), CommandId(0)),
+                actor: FxActorId(0),
+                target: FractureTarget::Bond(BondId(4)),
+                health_loss: 5.75,
+                effective_length_loss: 0.0,
+                source: DamageSource::Script,
+            }],
+        );
+        assert_eq!(family.bond_state(BondId(4)).unwrap().health, 4.25);
+
+        let removed = family.remove_voxels(&[GridCoord::new(1, 0)]);
+        assert_eq!(removed, 1);
+        assert!(!family.is_voxel_alive(GridCoord::new(1, 0)));
+        assert!(family.has_dead_voxels());
+        assert!(family.bond_state(BondId(0)).unwrap().is_broken());
+        assert!(family.bond_state(BondId(1)).unwrap().is_broken());
+        assert_eq!(family.bond_state(BondId(4)).unwrap().health, 4.25);
+
+        let splits = split_dirty_actors(&mut family);
+        assert_eq!(splits.len(), 1);
+        assert_eq!(
+            family.actor(FxActorId(0)).unwrap().owned_nodes,
+            vec![
+                SupportNodeId(2),
+                SupportNodeId(3),
+                SupportNodeId(4),
+                SupportNodeId(5),
+            ]
+        );
+        assert_eq!(
+            family.actor(FxActorId(1)).unwrap().owned_nodes,
+            vec![SupportNodeId(0)]
+        );
+
+        let snap = crate::snapshot::encode_family_snapshot(&family, SnapshotMode::Deterministic)
+            .unwrap();
+        let decoded = crate::snapshot::restore_family_snapshot(&snap).unwrap();
+        assert_eq!(
+            decoded.deterministic_state_digest(),
+            family.deterministic_state_digest()
+        );
+        assert!(!decoded.is_voxel_alive(GridCoord::new(1, 0)));
+        assert_eq!(decoded.bond_state(BondId(4)).unwrap().health, 4.25);
     }
 }

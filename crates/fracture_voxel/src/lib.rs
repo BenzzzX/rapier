@@ -4,7 +4,8 @@
 //! Parry; it builds `FxAsset` values and commits repaired topology through the
 //! narrow core repair API.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use fracture_core::{
     BondId, BondRuntimeState, Chunk2D, ChunkId, FamilyExtractError, FxActorId, FxAsset,
@@ -34,15 +35,76 @@ pub struct VoxelAuthoringInput {
     pub default_shear_limit: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoxelBondMaterialRule {
+    pub tension_scale_permille: u32,
+    pub compression_scale_permille: u32,
+    pub shear_scale_permille: u32,
+}
+
+impl Default for VoxelBondMaterialRule {
+    fn default() -> Self {
+        Self {
+            tension_scale_permille: 1000,
+            compression_scale_permille: 1000,
+            shear_scale_permille: 1000,
+        }
+    }
+}
+
+impl VoxelBondMaterialRule {
+    pub fn scaled(tension: f32, compression: f32, shear: f32) -> Self {
+        let to_permille = |v: f32| -> u32 {
+            if v.is_finite() && v >= 0.0 {
+                (v * 1000.0).round().max(1.0) as u32
+            } else {
+                1000
+            }
+        };
+        Self {
+            tension_scale_permille: to_permille(tension),
+            compression_scale_permille: to_permille(compression),
+            shear_scale_permille: to_permille(shear),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VoxelAuthoringOptions {
     pub material_cluster_rules: BTreeMap<u16, VoxelClusterPolicy>,
     pub hierarchy_policy: VoxelHierarchyPolicy,
+    pub material_pair_rules: BTreeMap<(u16, u16), VoxelBondMaterialRule>,
+    pub enable_orientation_anisotropy: bool,
 }
 
 impl VoxelAuthoringOptions {
     pub fn with_material_rule(mut self, material: u16, rule: VoxelClusterPolicy) -> Self {
         self.material_cluster_rules.insert(material, rule);
+        self
+    }
+
+    pub fn with_hierarchy_policy(mut self, policy: VoxelHierarchyPolicy) -> Self {
+        self.hierarchy_policy = policy;
+        self
+    }
+
+    pub fn with_material_pair_rule(
+        mut self,
+        mat_a: u16,
+        mat_b: u16,
+        rule: VoxelBondMaterialRule,
+    ) -> Self {
+        let key = if mat_a <= mat_b {
+            (mat_a, mat_b)
+        } else {
+            (mat_b, mat_a)
+        };
+        self.material_pair_rules.insert(key, rule);
+        self
+    }
+
+    pub fn with_orientation_anisotropy(mut self, enabled: bool) -> Self {
+        self.enable_orientation_anisotropy = enabled;
         self
     }
 }
@@ -118,6 +180,7 @@ pub enum VoxelHierarchyPolicy {
     #[default]
     Flat,
     ParentChunksByMaterial,
+    MultiLevelAgglomerative,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1004,7 +1067,7 @@ pub fn author_voxel_asset_with_options(
         &support_node_map,
         &options,
     );
-    let core = make_core_asset(
+    let mut core = make_core_asset(
         input.width,
         input.height,
         input.voxel_size,
@@ -1017,6 +1080,9 @@ pub fn author_voxel_asset_with_options(
         input.default_tension_limit,
         input.default_shear_limit,
     )?;
+    if !options.material_pair_rules.is_empty() || options.enable_orientation_anisotropy {
+        apply_material_and_orientation_bond_rules(&mut core, input.orientation.as_deref(), &options);
+    }
     let asset = AuthoredVoxelAsset {
         summaries: node_summaries(
             &core,
@@ -1795,12 +1861,7 @@ fn assign_natural_voronoi_bins_for_material_serial(
     seeds: &[NaturalVoronoiRuntimeSeed],
     bins: &mut [Option<u32>],
 ) {
-    for coord in all_coords(input.width, input.height) {
-        let idx = index(input.width, coord);
-        if input.occupancy[idx] && input.fracture_material[idx] == material {
-            bins[idx] = Some(assign_natural_voronoi_seed(coord, seeds, natural));
-        }
-    }
+    assign_natural_voronoi_bins_geodesic(input, material, natural, seeds, bins);
 }
 
 #[cfg(feature = "parallel")]
@@ -1811,13 +1872,148 @@ fn assign_natural_voronoi_bins_for_material_parallel(
     seeds: &[NaturalVoronoiRuntimeSeed],
     bins: &mut [Option<u32>],
 ) {
-    let width = input.width as usize;
-    bins.par_iter_mut().enumerate().for_each(|(idx, bin)| {
-        if input.occupancy[idx] && input.fracture_material[idx] == material {
-            let coord = GridCoord::new((idx % width) as u32, (idx / width) as u32);
-            *bin = Some(assign_natural_voronoi_seed(coord, seeds, natural));
+    // Multi-source geodesic Dijkstra is O(V log V) and strictly deterministic,
+    // guaranteeing parallel and serial paths produce identical cell partitions.
+    assign_natural_voronoi_bins_geodesic(input, material, natural, seeds, bins);
+}
+
+fn assign_natural_voronoi_bins_geodesic(
+    input: &VoxelAuthoringInput,
+    material: u16,
+    natural: &NaturalVoronoi,
+    seeds: &[NaturalVoronoiRuntimeSeed],
+    bins: &mut [Option<u32>],
+) {
+    const BASE_OFFSET: i64 = 1_000_000_000;
+    const ORTHO_STEP: i64 = NaturalVoronoi::DISTANCE_SCALE_ONE as i64;
+    const DIAG_STEP: i64 = 1448;
+
+    let total = cell_count(input.width, input.height);
+    if total == 0 || seeds.is_empty() {
+        return;
+    }
+
+    let is_mat = |coord: GridCoord| -> bool {
+        let i = index(input.width, coord);
+        input.occupancy[i] && input.fracture_material[i] == material
+    };
+
+    let mut best_cost = vec![i64::MAX; total];
+    let mut best_seed = vec![u32::MAX; total];
+    let mut heap = BinaryHeap::<Reverse<(i64, u32, usize)>>::new();
+
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        if seed.position.x >= input.width || seed.position.y >= input.height {
+            continue;
         }
-    });
+        if !is_mat(seed.position) {
+            continue;
+        }
+        let s_idx = index(input.width, seed.position);
+        let sid = seed_idx as u32;
+        let mut init_cost = BASE_OFFSET;
+        for field in &natural.fields {
+            if grid_distance_sq(seed.position, field.center) <= squared_u32(field.radius) {
+                init_cost = init_cost.saturating_sub(field.distance_bias);
+            }
+        }
+        let amp = natural.noise.amplitude.saturating_abs();
+        if amp > 0 {
+            let jitter = signed_hash_noise(
+                hash_grid_coord(natural.noise.seed, seed.position, 1 ^ u64::from(sid)),
+                amp.min(ORTHO_STEP),
+            );
+            init_cost = init_cost.saturating_add(jitter);
+        }
+        if (init_cost, sid) < (best_cost[s_idx], best_seed[s_idx]) {
+            best_cost[s_idx] = init_cost;
+            best_seed[s_idx] = sid;
+            heap.push(Reverse((init_cost, sid, s_idx)));
+        }
+    }
+
+    let w_i32 = input.width as i32;
+    let h_i32 = input.height as i32;
+    const DIRS: [(i32, i32, i64); 8] = [
+        (-1, 0, ORTHO_STEP),
+        (1, 0, ORTHO_STEP),
+        (0, -1, ORTHO_STEP),
+        (0, 1, ORTHO_STEP),
+        (-1, -1, DIAG_STEP),
+        (1, -1, DIAG_STEP),
+        (-1, 1, DIAG_STEP),
+        (1, 1, DIAG_STEP),
+    ];
+
+    while let Some(Reverse((cur_cost, sid, u_idx))) = heap.pop() {
+        if cur_cost > best_cost[u_idx] || (cur_cost == best_cost[u_idx] && sid > best_seed[u_idx]) {
+            continue;
+        }
+        let ux = (u_idx as u32 % input.width) as i32;
+        let uy = (u_idx as u32 / input.width) as i32;
+        let seed_pos = seeds[sid as usize].position;
+
+        for (dx, dy, base_step) in DIRS {
+            let vx = ux + dx;
+            let vy = uy + dy;
+            if vx < 0 || vy < 0 || vx >= w_i32 || vy >= h_i32 {
+                continue;
+            }
+            let v_coord = GridCoord::new(vx as u32, vy as u32);
+            if !is_mat(v_coord) {
+                continue;
+            }
+            if dx != 0 && dy != 0 {
+                let bridge_x = is_mat(GridCoord::new((ux + dx) as u32, uy as u32));
+                let bridge_y = is_mat(GridCoord::new(ux as u32, (uy + dy) as u32));
+                if !bridge_x && !bridge_y {
+                    continue;
+                }
+            }
+
+            let mut step = base_step;
+            for field in &natural.fields {
+                let r_sq = squared_u32(field.radius);
+                if grid_distance_sq(v_coord, field.center) <= r_sq
+                    && grid_distance_sq(seed_pos, field.center) <= r_sq
+                {
+                    let scale = i64::from(field.distance_scale.max(1));
+                    step = (step.saturating_mul(scale) / ORTHO_STEP).max(1);
+                }
+            }
+            let amp = natural.noise.amplitude.saturating_abs();
+            if amp > 0 {
+                let edge_jitter = signed_hash_noise(
+                    hash_grid_coord(
+                        natural.noise.seed ^ u64::from(sid),
+                        v_coord,
+                        hash_grid_coord(natural.noise.seed, seed_pos, 2),
+                    ),
+                    amp.min((step * 3) / 4),
+                );
+                step = step.saturating_add(edge_jitter).max(1);
+            }
+
+            let next_cost = cur_cost.saturating_add(step);
+            let v_idx = index(input.width, v_coord);
+            if (next_cost, sid) < (best_cost[v_idx], best_seed[v_idx]) {
+                best_cost[v_idx] = next_cost;
+                best_seed[v_idx] = sid;
+                heap.push(Reverse((next_cost, sid, v_idx)));
+            }
+        }
+    }
+
+    for coord in all_coords(input.width, input.height) {
+        let idx = index(input.width, coord);
+        if input.occupancy[idx] && input.fracture_material[idx] == material {
+            bins[idx] = if best_seed[idx] != u32::MAX {
+                Some(best_seed[idx])
+            } else {
+                Some(assign_natural_voronoi_seed_euclidean(coord, seeds, natural))
+            };
+        }
+    }
 }
 
 #[cfg(all(test, feature = "parallel"))]
@@ -1850,6 +2046,205 @@ fn build_natural_voronoi_bins_serial(
     Some(bins)
 }
 
+/// O(V) two-pass 3-4 Chamfer Distance Transform inside voxels of `material`.
+pub fn compute_material_chamfer_sdf(
+    width: u32,
+    height: u32,
+    occupancy: &[bool],
+    fracture_material: &[u16],
+    material: u16,
+) -> Vec<u16> {
+    let total = cell_count(width, height);
+    let mut sdf = vec![0u16; total];
+    if width == 0 || height == 0 {
+        return sdf;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let inf = u16::MAX / 2;
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !occupancy[idx] || fracture_material[idx] != material {
+                continue;
+            }
+            let touches_empty_or_border = x == 0
+                || y == 0
+                || x + 1 == w
+                || y + 1 == h
+                || !occupancy[idx - 1]
+                || fracture_material[idx - 1] != material
+                || !occupancy[idx + 1]
+                || fracture_material[idx + 1] != material
+                || !occupancy[idx - w]
+                || fracture_material[idx - w] != material
+                || !occupancy[idx + w]
+                || fracture_material[idx + w] != material;
+            if touches_empty_or_border {
+                sdf[idx] = 3;
+            } else {
+                let mut d = inf;
+                d = d.min(sdf[idx - 1].saturating_add(3));
+                d = d.min(sdf[idx - w].saturating_add(3));
+                d = d.min(sdf[idx - w - 1].saturating_add(4));
+                d = d.min(sdf[idx - w + 1].saturating_add(4));
+                sdf[idx] = d;
+            }
+        }
+    }
+
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let idx = y * w + x;
+            if sdf[idx] <= 3 {
+                continue;
+            }
+            let mut d = sdf[idx];
+            if x + 1 < w {
+                d = d.min(sdf[idx + 1].saturating_add(3));
+            }
+            if y + 1 < h {
+                d = d.min(sdf[idx + w].saturating_add(3));
+                if x + 1 < w {
+                    d = d.min(sdf[idx + w + 1].saturating_add(4));
+                }
+                if x > 0 {
+                    d = d.min(sdf[idx + w - 1].saturating_add(4));
+                }
+            }
+            sdf[idx] = d;
+        }
+    }
+
+    sdf
+}
+
+fn append_neck_saddle_seeds(
+    input: &VoxelAuthoringInput,
+    material: u16,
+    sdf: &[u16],
+    max_pairs: usize,
+    used: &mut BTreeSet<GridCoord>,
+    seeds: &mut Vec<NaturalVoronoiRuntimeSeed>,
+) {
+    if max_pairs == 0 || input.width < 3 || input.height < 3 {
+        return;
+    }
+    let w = input.width as usize;
+    let h = input.height as usize;
+    let is_mat_xy = |x: usize, y: usize| -> bool {
+        let idx = y * w + x;
+        input.occupancy[idx] && input.fracture_material[idx] == material
+    };
+    let span_x = |cx: usize, cy: usize| -> usize {
+        if !is_mat_xy(cx, cy) {
+            return 0;
+        }
+        let mut s = 1usize;
+        let mut lx = cx;
+        while lx > 0 && is_mat_xy(lx - 1, cy) {
+            lx -= 1;
+            s += 1;
+        }
+        let mut rx = cx;
+        while rx + 1 < w && is_mat_xy(rx + 1, cy) {
+            rx += 1;
+            s += 1;
+        }
+        s
+    };
+    let span_y = |cx: usize, cy: usize| -> usize {
+        if !is_mat_xy(cx, cy) {
+            return 0;
+        }
+        let mut s = 1usize;
+        let mut uy = cy;
+        while uy > 0 && is_mat_xy(cx, uy - 1) {
+            uy -= 1;
+            s += 1;
+        }
+        let mut dy = cy;
+        while dy + 1 < h && is_mat_xy(cx, dy + 1) {
+            dy += 1;
+            s += 1;
+        }
+        s
+    };
+
+    let mut candidates = Vec::<(u16, GridCoord, GridCoord, GridCoord)>::new();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let d = sdf[idx];
+            if d == 0 || d > 12 {
+                continue;
+            }
+            let sx = span_x(x, y);
+            let mut up_wider = false;
+            let mut dn_wider = false;
+            for step in 2usize..=4usize {
+                if y >= step && span_x(x, y - step) >= sx + 2 {
+                    up_wider = true;
+                }
+                if y + step < h && span_x(x, y + step) >= sx + 2 {
+                    dn_wider = true;
+                }
+            }
+            if up_wider && dn_wider {
+                let c_up = GridCoord::new(x as u32, y.saturating_sub(2) as u32);
+                let c_dn = GridCoord::new(x as u32, (y + 2).min(h - 1) as u32);
+                candidates.push((d, GridCoord::new(x as u32, y as u32), c_up, c_dn));
+                continue;
+            }
+            let sy = span_y(x, y);
+            let mut left_wider = false;
+            let mut right_wider = false;
+            for step in 2usize..=4usize {
+                if x >= step && span_y(x - step, y) >= sy + 2 {
+                    left_wider = true;
+                }
+                if x + step < w && span_y(x + step, y) >= sy + 2 {
+                    right_wider = true;
+                }
+            }
+            if left_wider && right_wider {
+                let c_l = GridCoord::new(x.saturating_sub(2) as u32, y as u32);
+                let c_r = GridCoord::new((x + 2).min(w - 1) as u32, y as u32);
+                candidates.push((d, GridCoord::new(x as u32, y as u32), c_l, c_r));
+            }
+        }
+    }
+
+    candidates.sort_by_key(|c| (c.0, c.1));
+    let mut injected_pairs = 0usize;
+    let mut placed_centers = Vec::<GridCoord>::new();
+    for (_, center, flank_a, flank_b) in candidates {
+        if injected_pairs >= max_pairs {
+            break;
+        }
+        if placed_centers
+            .iter()
+            .any(|p| grid_distance_sq(*p, center) <= 9)
+        {
+            continue;
+        }
+        if is_mat_xy(flank_a.x as usize, flank_a.y as usize)
+            && is_mat_xy(flank_b.x as usize, flank_b.y as usize)
+            && flank_a != flank_b
+        {
+            if used.insert(flank_a) {
+                seeds.push(NaturalVoronoiRuntimeSeed { position: flank_a });
+            }
+            if used.insert(flank_b) {
+                seeds.push(NaturalVoronoiRuntimeSeed { position: flank_b });
+            }
+            placed_centers.push(center);
+            injected_pairs += 1;
+        }
+    }
+}
+
 fn natural_voronoi_seeds(
     input: &VoxelAuthoringInput,
     material: u16,
@@ -1880,9 +2275,28 @@ fn natural_voronoi_seeds(
             seed_count,
             random_seed,
         } => {
+            if *seed_count >= 2 {
+                let sdf = compute_material_chamfer_sdf(
+                    input.width,
+                    input.height,
+                    &input.occupancy,
+                    &input.fracture_material,
+                    material,
+                );
+                let max_neck_pairs = (*seed_count / 4).clamp(1, 2);
+                append_neck_saddle_seeds(
+                    input,
+                    material,
+                    &sdf,
+                    max_neck_pairs,
+                    &mut used,
+                    &mut seeds,
+                );
+            }
+            let remaining = seed_count.saturating_sub(seeds.len());
             append_sampled_natural_seeds(
                 &occupied,
-                *seed_count,
+                remaining,
                 *random_seed ^ u64::from(material),
                 &mut used,
                 &mut seeds,
@@ -1937,7 +2351,7 @@ fn append_sampled_natural_seeds(
     }
 }
 
-fn assign_natural_voronoi_seed(
+fn assign_natural_voronoi_seed_euclidean(
     coord: GridCoord,
     seeds: &[NaturalVoronoiRuntimeSeed],
     natural: &NaturalVoronoi,
@@ -2122,7 +2536,7 @@ fn orientation_major_axis(angle: u16) -> VoxelClusterAxis {
 }
 
 fn build_authored_chunks(
-    _width: u32,
+    width: u32,
     fracture_material: &[u16],
     support_node_map: &[Option<SupportNodeId>],
     options: &VoxelAuthoringOptions,
@@ -2174,6 +2588,173 @@ fn build_authored_chunks(
             }
             Some(chunks)
         }
+        VoxelHierarchyPolicy::MultiLevelAgglomerative => {
+            let mut material_by_node = BTreeMap::<SupportNodeId, u16>::new();
+            for (idx, node) in support_node_map.iter().enumerate() {
+                if let Some(node) = *node {
+                    material_by_node
+                        .entry(node)
+                        .or_insert(fracture_material[idx]);
+                }
+            }
+            if material_by_node.is_empty() {
+                return Some(Vec::new());
+            }
+            let nodes: Vec<SupportNodeId> = material_by_node.keys().copied().collect();
+            if nodes.len() <= 1 {
+                return Some(vec![Chunk2D {
+                    id: ChunkId(nodes[0].0),
+                    support_nodes: vec![nodes[0]],
+                    parent: None,
+                }]);
+            }
+
+            let mut node_to_idx = BTreeMap::<SupportNodeId, usize>::new();
+            for (i, &n) in nodes.iter().enumerate() {
+                node_to_idx.insert(n, i);
+            }
+            let n_cnt = nodes.len();
+            let mut node_adj: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); n_cnt];
+            let w = width as usize;
+            let h = if w > 0 { support_node_map.len() / w } else { 0 };
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let Some(na) = support_node_map[idx] else {
+                        continue;
+                    };
+                    let ia = node_to_idx[&na];
+                    let ma = material_by_node[&na];
+                    for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                        if nx >= w || ny >= h {
+                            continue;
+                        }
+                        if let Some(nb) = support_node_map[ny * w + nx] {
+                            if nb != na {
+                                let ib = node_to_idx[&nb];
+                                let bonus = if ma == material_by_node[&nb] { 100 } else { 1 };
+                                *node_adj[ia].entry(ib).or_insert(0) += bonus;
+                                *node_adj[ib].entry(ia).or_insert(0) += bonus;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let l1_group_size = if n_cnt <= 8 { 2 } else { 4 };
+            let mut l1_of_node = vec![usize::MAX; n_cnt];
+            let mut l1_members: Vec<Vec<usize>> = Vec::new();
+            for seed in 0..n_cnt {
+                if l1_of_node[seed] != usize::MAX {
+                    continue;
+                }
+                let g_idx = l1_members.len();
+                let mut members = vec![seed];
+                l1_of_node[seed] = g_idx;
+                while members.len() < l1_group_size {
+                    let mut best: Option<(u32, usize)> = None;
+                    for &m in &members {
+                        for (&nbr, &w_edge) in &node_adj[m] {
+                            if l1_of_node[nbr] == usize::MAX {
+                                if best.is_none_or(|(bw, bi)| (w_edge, usize::MAX - nbr) > (bw, usize::MAX - bi)) {
+                                    best = Some((w_edge, nbr));
+                                }
+                            }
+                        }
+                    }
+                    let Some((_, pick)) = best else {
+                        break;
+                    };
+                    l1_of_node[pick] = g_idx;
+                    members.push(pick);
+                }
+                l1_members.push(members);
+            }
+
+            let l1_cnt = l1_members.len();
+            let mut l1_adj: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); l1_cnt];
+            for (ia, edges) in node_adj.iter().enumerate() {
+                let ga = l1_of_node[ia];
+                for (&ib, &w_edge) in edges {
+                    let gb = l1_of_node[ib];
+                    if ga != gb {
+                        *l1_adj[ga].entry(gb).or_insert(0) += w_edge;
+                    }
+                }
+            }
+
+            let l2_group_size = if l1_cnt <= 2 {
+                1
+            } else if l1_cnt <= 4 {
+                2
+            } else {
+                3
+            };
+            let mut l2_of_l1 = vec![usize::MAX; l1_cnt];
+            let mut l2_members: Vec<Vec<usize>> = Vec::new();
+            for seed in 0..l1_cnt {
+                if l2_of_l1[seed] != usize::MAX {
+                    continue;
+                }
+                let g_idx = l2_members.len();
+                let mut members = vec![seed];
+                l2_of_l1[seed] = g_idx;
+                while members.len() < l2_group_size {
+                    let mut best: Option<(u32, usize)> = None;
+                    for &m in &members {
+                        for (&nbr, &w_edge) in &l1_adj[m] {
+                            if l2_of_l1[nbr] == usize::MAX {
+                                if best.is_none_or(|(bw, bi)| (w_edge, usize::MAX - nbr) > (bw, usize::MAX - bi)) {
+                                    best = Some((w_edge, nbr));
+                                }
+                            }
+                        }
+                    }
+                    let Some((_, pick)) = best else {
+                        break;
+                    };
+                    l2_of_l1[pick] = g_idx;
+                    members.push(pick);
+                }
+                l2_members.push(members);
+            }
+
+            let mut next_chunk_id = nodes.iter().map(|n| n.0).max().unwrap_or(0) + 1;
+            let mut l1_ids = Vec::with_capacity(l1_cnt);
+            for _ in 0..l1_cnt {
+                l1_ids.push(ChunkId(next_chunk_id));
+                next_chunk_id += 1;
+            }
+            let mut l2_ids = Vec::with_capacity(l2_members.len());
+            for _ in 0..l2_members.len() {
+                l2_ids.push(ChunkId(next_chunk_id));
+                next_chunk_id += 1;
+            }
+
+            let mut chunks = Vec::with_capacity(l2_ids.len() + l1_ids.len() + nodes.len());
+            for &l2_id in &l2_ids {
+                chunks.push(Chunk2D {
+                    id: l2_id,
+                    support_nodes: vec![],
+                    parent: None,
+                });
+            }
+            for (l1_idx, &l1_id) in l1_ids.iter().enumerate() {
+                chunks.push(Chunk2D {
+                    id: l1_id,
+                    support_nodes: vec![],
+                    parent: Some(l2_ids[l2_of_l1[l1_idx]]),
+                });
+            }
+            for (node_idx, &node_id) in nodes.iter().enumerate() {
+                chunks.push(Chunk2D {
+                    id: ChunkId(node_id.0),
+                    support_nodes: vec![node_id],
+                    parent: Some(l1_ids[l1_of_node[node_idx]]),
+                });
+            }
+            Some(chunks)
+        }
     }
 }
 
@@ -2203,7 +2784,116 @@ fn make_core_asset(
     desc.default_bond_health = default_bond_health;
     desc.default_tension_limit = default_tension_limit;
     desc.default_shear_limit = default_shear_limit;
-    Ok(FxAsset::from_desc(desc)?)
+    let mut core = FxAsset::from_desc(desc)?;
+    apply_hierarchy_lca_bond_multipliers(&mut core);
+    Ok(core)
+}
+
+fn apply_hierarchy_lca_bond_multipliers(core: &mut FxAsset) {
+    let chunks = core.chunks();
+    if chunks.is_empty() {
+        return;
+    }
+    let parent_of: BTreeMap<ChunkId, Option<ChunkId>> =
+        chunks.iter().map(|c| (c.id, c.parent)).collect();
+    let mut has_three_tiers = false;
+    let mut node_ancestors: BTreeMap<SupportNodeId, (ChunkId, ChunkId)> = BTreeMap::new();
+    for node in core.support_nodes() {
+        let Some(Some(p1)) = parent_of.get(&node.chunk_id).copied() else {
+            continue;
+        };
+        let Some(Some(p2)) = parent_of.get(&p1).copied() else {
+            continue;
+        };
+        has_three_tiers = true;
+        node_ancestors.insert(node.id, (p1, p2));
+    }
+    if !has_three_tiers {
+        return;
+    }
+    core.apply_internal_bond_limits(|bond, _na, _nb| {
+        let mult = match (
+            node_ancestors.get(&bond.node_a),
+            node_ancestors.get(&bond.node_b),
+        ) {
+            (Some(&(l1_a, l2_a)), Some(&(l1_b, l2_b))) => {
+                if l1_a == l1_b {
+                    2.5
+                } else if l2_a == l2_b {
+                    1.65
+                } else {
+                    1.0
+                }
+            }
+            _ => 1.0,
+        };
+        (
+            bond.tension_limit * mult,
+            bond.compression_limit * mult,
+            bond.shear_limit * mult,
+        )
+    });
+}
+
+fn apply_material_and_orientation_bond_rules(
+    core: &mut FxAsset,
+    orientations: Option<&[u16]>,
+    options: &VoxelAuthoringOptions,
+) {
+    let mut node_info: BTreeMap<SupportNodeId, (u16, Vec2)> = BTreeMap::new();
+    let w = core.occupancy().width();
+    for node in core.support_nodes() {
+        let axis = orientations
+            .and_then(|map| {
+                let mut sum_x = 0.0f32;
+                let mut sum_y = 0.0f32;
+                for coord in &node.voxels {
+                    let ang = (map[coord.y as usize * w as usize + coord.x as usize] as f32
+                        / u16::MAX as f32)
+                        * std::f32::consts::TAU;
+                    // Double-angle orientation vector for +/-pi equivalence
+                    sum_x += (2.0f32 * ang).cos();
+                    sum_y += (2.0f32 * ang).sin();
+                }
+                let mag = (sum_x * sum_x + sum_y * sum_y).sqrt();
+                (mag > 1e-4).then(|| {
+                    let half = 0.5 * sum_y.atan2(sum_x);
+                    Vec2::new(half.cos(), half.sin())
+                })
+            })
+            .unwrap_or(Vec2::new(1.0, 0.0));
+        node_info.insert(node.id, (node.material_id, axis));
+    }
+
+    core.apply_internal_bond_limits(|bond, _na, _nb| {
+        let mut t = bond.tension_limit;
+        let mut c = bond.compression_limit;
+        let mut s = bond.shear_limit;
+        if let (Some(&(ma, aa)), Some(&(mb, ab))) =
+            (node_info.get(&bond.node_a), node_info.get(&bond.node_b))
+        {
+            let key = if ma <= mb { (ma, mb) } else { (mb, ma) };
+            if let Some(rule) = options.material_pair_rules.get(&key) {
+                t *= rule.tension_scale_permille as f32 * 0.001;
+                c *= rule.compression_scale_permille as f32 * 0.001;
+                s *= rule.shear_scale_permille as f32 * 0.001;
+            }
+            if options.enable_orientation_anisotropy {
+                let avg_axis = (aa + ab).normalized_or_zero();
+                let alignment = if avg_axis != Vec2::ZERO {
+                    avg_axis.dot(bond.normal).abs().clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                // Strong along fiber grain (alignment -> 1), cleaves easily across fiber planes (alignment -> 0)
+                let aniso_t = 0.65 + 0.55 * alignment;
+                let aniso_s = 0.75 + 0.25 * alignment;
+                t *= aniso_t;
+                s *= aniso_s;
+            }
+        }
+        (t, c, s)
+    });
 }
 
 fn connected_components_by_key<K, F>(
@@ -3381,6 +4071,7 @@ mod tests {
                 (2, VoxelClusterPolicy::isotropic(1, 1)),
             ]),
             hierarchy_policy: VoxelHierarchyPolicy::ParentChunksByMaterial,
+            ..Default::default()
         };
 
         let asset = author_voxel_asset_with_options(input, options).unwrap();
@@ -4016,6 +4707,131 @@ mod tests {
         assert_eq!(split_events.len(), 1);
         assert_eq!(split_events[0].parent_actor, FxActorId(1));
         assert!(!runtime.family().is_dirty(FxActorId(1)));
+    }
+
+    #[test]
+    fn natural_voronoi_u_shape_geodesic_does_not_jump_air_gap() {
+        // U-shape: two vertical arms (x=0..=2 and x=6..=8) separated by a 3-voxel air gap,
+        // joined only along the bottom bridge (y=0..=1).
+        let mut rows_str = Vec::new();
+        let mut materials = Vec::new();
+        for y in 0..8u32 {
+            let mut row = String::new();
+            for x in 0..9u32 {
+                let solid = y < 2 || x < 3 || x >= 6;
+                row.push(if solid { '#' } else { '.' });
+                materials.push(if solid { 1 } else { 0 });
+            }
+            rows_str.push(row);
+        }
+        let rows: Vec<&str> = rows_str.iter().map(String::as_str).collect();
+        let input = input_from_rows(&rows, &materials);
+        // Place seed 0 near the top of left arm (1, 7), seed 1 further down left arm (1, 2),
+        // and seed 2 on the bottom bridge (4, 0) ONLY — nothing on right arm top!
+        // Geodesic propagation must walk around the bottom bridge so right arm goes to seed 2,
+        // NEVER jumping across the x=3..5 air gap from seed 0!
+        let options = VoxelAuthoringOptions::default().with_material_rule(
+            1,
+            VoxelClusterPolicy::natural_voronoi(vec![
+                GridCoord::new(1, 7),
+                GridCoord::new(1, 2),
+                GridCoord::new(4, 0),
+            ]),
+        );
+
+        let asset = author_voxel_asset_with_options(input, options).unwrap();
+        let right_top_node = asset.core().node_at(GridCoord::new(7, 7)).unwrap();
+        let bridge_node = asset.core().node_at(GridCoord::new(4, 0)).unwrap();
+        let left_top_node = asset.core().node_at(GridCoord::new(1, 7)).unwrap();
+
+        assert_eq!(
+            right_top_node, bridge_node,
+            "right arm must belong to bottom bridge geodesic path, not jump the air gap from left arm"
+        );
+        assert_ne!(right_top_node, left_top_node);
+        asset.validate_exact_cover().unwrap();
+    }
+
+    #[test]
+    fn natural_voronoi_hourglass_places_seam_across_narrow_neck() {
+        // Upright hourglass: thick top/bottom bells (width 8), narrowing to width 2 at y=5..6.
+        let pattern = [
+            "########",
+            "########",
+            "########",
+            ".######.",
+            "..####..",
+            "...##...",
+            "...##...",
+            "..####..",
+            ".######.",
+            "########",
+            "########",
+            "########",
+        ];
+        let mut materials = Vec::with_capacity(8 * 12);
+        for row in pattern {
+            for ch in row.bytes() {
+                materials.push(if ch == b'#' { 1 } else { 0 });
+            }
+        }
+        let input = input_from_rows(&pattern, &materials);
+        let options = VoxelAuthoringOptions::default()
+            .with_material_rule(1, VoxelClusterPolicy::natural_voronoi_generated(2, 42));
+
+        let asset = author_voxel_asset_with_options(input, options).unwrap();
+        let n_above_neck = asset.core().node_at(GridCoord::new(3, 3)).unwrap();
+        let n_below_neck = asset.core().node_at(GridCoord::new(3, 8)).unwrap();
+        assert_ne!(
+            n_above_neck, n_below_neck,
+            "SDF saddle seeding must split the hourglass across its narrow neck rather than bridging bells"
+        );
+        asset.validate_exact_cover().unwrap();
+    }
+
+    #[test]
+    fn multi_level_agglomerative_hierarchy_cleaves_macro_seams_before_micro_seams() {
+        let width = 12u32;
+        let height = 4u32;
+        let mut input = input_from_rows(
+            &[
+                "############",
+                "############",
+                "############",
+                "############",
+            ],
+            &vec![1u16; (width * height) as usize],
+        );
+        input.default_tension_limit = 10.0;
+        input.default_shear_limit = 10.0;
+        let options = VoxelAuthoringOptions::default()
+            .with_material_rule(1, VoxelClusterPolicy::natural_voronoi_generated(12, 999))
+            .with_hierarchy_policy(VoxelHierarchyPolicy::MultiLevelAgglomerative);
+
+        let asset = author_voxel_asset_with_options(input, options).unwrap();
+        assert!(asset.core().chunks().len() > asset.core().support_nodes().len());
+
+        let mut limits: Vec<f32> = asset
+            .core()
+            .internal_bonds()
+            .iter()
+            .map(|b| b.tension_limit)
+            .collect();
+        limits.sort_by(|a, b| a.total_cmp(b));
+        let min_limit = limits.first().copied().unwrap();
+        let max_limit = limits.last().copied().unwrap();
+        assert!(
+            (min_limit - 10.0).abs() < 1e-4,
+            "macro L2 fault bonds must keep 1.0x tension limit"
+        );
+        assert!(
+            max_limit >= 24.9,
+            "intra-L1 leaf bonds must carry 2.5x resistance ({max_limit}) so macro seams cleave first"
+        );
+
+        let snap_bytes = asset.to_snapshot_bytes().unwrap();
+        let restored = AuthoredVoxelAsset::from_snapshot_bytes(&snap_bytes).unwrap();
+        assert_eq!(restored.core(), asset.core());
     }
 
     #[allow(dead_code)]

@@ -604,6 +604,8 @@ impl ImpulseJointSet {
             let rb2 = &bodies[joint.body2];
 
             if joint.data.is_enabled()
+                && rb1.is_enabled()
+                && rb2.is_enabled()
                 && (rb1.is_dynamic_or_kinematic() || rb2.is_dynamic_or_kinematic())
                 && (!rb1.is_dynamic_or_kinematic() || !rb1.is_sleeping())
                 && (!rb2.is_dynamic_or_kinematic() || !rb2.is_sleeping())
@@ -612,14 +614,17 @@ impl ImpulseJointSet {
                 // coloring/grouping and jacobian generation don't re-read the rigid-body set. `u32::MAX`
                 // marks a world-attached side (fixed, or defensively sleeping — its `active_set_id` indexes another island).
                 let solver_id = |rb: &crate::dynamics::RigidBody| {
-                    if rb.is_dynamic_or_kinematic() && !rb.is_sleeping() {
+                    if rb.is_enabled() && rb.is_dynamic_or_kinematic() && !rb.is_sleeping() {
                         rb.ids.active_set_id
                     } else {
                         u32::MAX
                     }
                 };
-                joint.solver_body_ids = [solver_id(rb1), solver_id(rb2)];
-                out.push(i);
+                let ids = [solver_id(rb1), solver_id(rb2)];
+                if ids != [u32::MAX; 2] {
+                    joint.solver_body_ids = ids;
+                    out.push(i);
+                }
             }
         }
     }

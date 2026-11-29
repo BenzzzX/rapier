@@ -61,6 +61,7 @@ pub struct QuickImpactSettings {
     pub softened_friction_scale: f32,
     pub softened_restitution_scale: f32,
     pub suppress_tunnel_window_frames: u16,
+    pub yield_cap_enabled: bool,
 }
 
 impl Default for QuickImpactSettings {
@@ -78,6 +79,7 @@ impl Default for QuickImpactSettings {
             softened_friction_scale: 0.25,
             softened_restitution_scale: 0.0,
             suppress_tunnel_window_frames: 0,
+            yield_cap_enabled: false,
         }
     }
 }
@@ -88,14 +90,31 @@ struct SuppressTunnelWindowKey {
     family: fracture_core::FxFamilyId,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ContactMaterialRegistry {
     pub collider_actors: BTreeMap<(u32, u32), DestructibleActorRef>,
     pub collider_voxels: BTreeMap<(u32, u32), Vec<VoxelContact>>,
+    pub collider_subshape_yield_force: BTreeMap<((u32, u32), u32), f32>,
     pub actor_metadata: BTreeMap<DestructibleActorRef, DestructibleActorContactMetadata>,
     pub material_properties: BTreeMap<u16, ContactMaterialProperties>,
     pub material_hardness: BTreeMap<u16, f32>,
     pub quick_impact_settings: QuickImpactSettings,
+    pub dt: f32,
+}
+
+impl Default for ContactMaterialRegistry {
+    fn default() -> Self {
+        Self {
+            collider_actors: BTreeMap::new(),
+            collider_voxels: BTreeMap::new(),
+            collider_subshape_yield_force: BTreeMap::new(),
+            actor_metadata: BTreeMap::new(),
+            material_properties: BTreeMap::new(),
+            material_hardness: BTreeMap::new(),
+            quick_impact_settings: QuickImpactSettings::default(),
+            dt: 1.0 / 60.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -216,50 +235,61 @@ impl FxContactHooks {
             .expect("pre-solver contact cache poisoned")
             .clone()
     }
-}
 
-impl PhysicsHooks for FxContactHooks {
-    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+    pub fn has_destructible_collider(
+        &self,
+        collider1: ColliderHandle,
+        collider2: ColliderHandle,
+    ) -> bool {
         let registry = self
             .registry
             .read()
             .expect("contact material registry poisoned");
-        let family1 = registry
+        registry
             .collider_actors
-            .get(&collider_key(context.collider1))
-            .map(|actor| actor.family);
-        let family2 = registry
-            .collider_actors
-            .get(&collider_key(context.collider2))
-            .map(|actor| actor.family);
-        drop(registry);
-
-        let tick = self.current_tick.load(Ordering::Relaxed);
-        let windows = self
-            .suppress_tunnel_windows
-            .lock()
-            .expect("suppress tunnel windows poisoned");
-        let suppress = match (family1, family2) {
-            (Some(family), None) => windows.get(&SuppressTunnelWindowKey {
-                projectile_collider: collider_key(context.collider2),
-                family,
-            }),
-            (None, Some(family)) => windows.get(&SuppressTunnelWindowKey {
-                projectile_collider: collider_key(context.collider1),
-                family,
-            }),
-            _ => None,
-        }
-        .is_some_and(|expires_at| *expires_at >= tick);
-
-        if suppress {
-            Some(SolverFlags::empty())
-        } else {
-            Some(SolverFlags::COMPUTE_RIGID_IMPULSES)
-        }
+            .contains_key(&collider_key(collider1))
+            || registry
+                .collider_actors
+                .contains_key(&collider_key(collider2))
     }
 
-    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+    pub fn collider_actor(&self, collider: ColliderHandle) -> Option<(fracture_core::FxFamilyId, fracture_core::FxActorId)> {
+        let registry = self
+            .registry
+            .read()
+            .expect("contact material registry poisoned");
+        registry
+            .collider_actors
+            .get(&collider_key(collider))
+            .map(|actor| (actor.family, actor.actor))
+    }
+
+    pub fn voxel_material_for_subshape(
+        &self,
+        collider: ColliderHandle,
+        subshape: u32,
+    ) -> Option<u16> {
+        let registry = self
+            .registry
+            .read()
+            .expect("contact material registry poisoned");
+        registry
+            .collider_voxels
+            .get(&collider_key(collider))
+            .and_then(|voxels| {
+                voxels
+                    .get(subshape as usize)
+                    .filter(|voxel| voxel.subshape == subshape)
+                    .or_else(|| voxels.iter().find(|voxel| voxel.subshape == subshape))
+            })
+            .map(|voxel| voxel.contact_material)
+    }
+
+    pub fn modify_solver_contacts_coupled(
+        &self,
+        context: &mut ContactModificationContext,
+        overwrite_surface_material: bool,
+    ) {
         if context.rigid().is_none() {
             return;
         }
@@ -286,7 +316,10 @@ impl PhysicsHooks for FxContactHooks {
             .copied()
             .any(|mapping| mapping_is_small_debris(mapping, &registry));
         let pair_is_destructible_vs_destructible = mappings.len() > 1;
-        let quick_impacts = if pair_contains_small_debris || pair_is_destructible_vs_destructible {
+        let quick_impacts = if pair_contains_small_debris
+            || pair_is_destructible_vs_destructible
+            || registry.quick_impact_settings.yield_cap_enabled
+        {
             vec![None; mappings.len()]
         } else {
             mappings
@@ -299,11 +332,44 @@ impl PhysicsHooks for FxContactHooks {
             .iter()
             .filter_map(|impact| impact.map(|impact| impact.action))
             .max();
-        let rigid = context.rigid_mut().unwrap();
-        *rigid.friction = properties.friction;
-        *rigid.restitution = properties.restitution;
-        if strongest_action == Some(QuickImpactAction::Soften) {
-            let settings = registry.quick_impact_settings;
+        if overwrite_surface_material {
+            let rigid = context.rigid_mut().unwrap();
+            *rigid.friction = properties.friction;
+            *rigid.restitution = properties.restitution;
+        }
+        let settings = registry.quick_impact_settings;
+        if settings.yield_cap_enabled && !pair_contains_small_debris {
+            let mut min_yield_impulse = f32::INFINITY;
+            for mapping in &mappings {
+                let (destructible_subshape, _) =
+                    contact_context_subshapes(mapping.side, context);
+                if let Some(&f_yield) = registry
+                    .collider_subshape_yield_force
+                    .get(&(collider_key(mapping.destructible_collider), destructible_subshape))
+                {
+                    let h = hardness_for_mapping(*mapping, context, &registry);
+                    let j_yield = (f_yield * registry.dt.max(1e-4) / h.max(0.05)).max(1e-4);
+                    min_yield_impulse = min_yield_impulse.min(j_yield);
+                }
+            }
+            if min_yield_impulse.is_finite() {
+                let rigid = context.rigid_mut().unwrap();
+                let active_count = rigid.solver_contacts.len().max(1) as f32;
+                let per_contact_cap = (min_yield_impulse / active_count).max(1e-4);
+                let cids: Vec<u32> = rigid
+                    .solver_contacts
+                    .iter()
+                    .map(|c| c.contact_indices()[0])
+                    .collect();
+                for cid in cids {
+                    let slot = cid as usize;
+                    if slot < rigid.contact_max_normal_impulses.len() {
+                        rigid.contact_max_normal_impulses[slot] = Some(per_contact_cap);
+                    }
+                }
+            }
+        } else if strongest_action == Some(QuickImpactAction::Soften) {
+            let rigid = context.rigid_mut().unwrap();
             *rigid.friction *= settings.softened_friction_scale;
             *rigid.restitution *= settings.softened_restitution_scale;
         } else if strongest_action == Some(QuickImpactAction::Suppress) {
@@ -389,6 +455,52 @@ impl PhysicsHooks for FxContactHooks {
                 used_fallback: cached.used_fallback,
             });
         }
+    }
+}
+
+impl PhysicsHooks for FxContactHooks {
+    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+        let registry = self
+            .registry
+            .read()
+            .expect("contact material registry poisoned");
+        let family1 = registry
+            .collider_actors
+            .get(&collider_key(context.collider1))
+            .map(|actor| actor.family);
+        let family2 = registry
+            .collider_actors
+            .get(&collider_key(context.collider2))
+            .map(|actor| actor.family);
+        drop(registry);
+
+        let tick = self.current_tick.load(Ordering::Relaxed);
+        let windows = self
+            .suppress_tunnel_windows
+            .lock()
+            .expect("suppress tunnel windows poisoned");
+        let suppress = match (family1, family2) {
+            (Some(family), None) => windows.get(&SuppressTunnelWindowKey {
+                projectile_collider: collider_key(context.collider2),
+                family,
+            }),
+            (None, Some(family)) => windows.get(&SuppressTunnelWindowKey {
+                projectile_collider: collider_key(context.collider1),
+                family,
+            }),
+            _ => None,
+        }
+        .is_some_and(|expires_at| *expires_at >= tick);
+
+        if suppress {
+            Some(SolverFlags::empty())
+        } else {
+            Some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+        }
+    }
+
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        self.modify_solver_contacts_coupled(context, true);
     }
 }
 
@@ -523,8 +635,8 @@ fn quick_impact_for_mapping(
     let rigid = context.rigid()?;
     let normal = *rigid.normal;
     let normal_sign = match mapping.side {
-        ContactPairSide::Collider1 => 1.0,
-        ContactPairSide::Collider2 => -1.0,
+        ContactPairSide::Collider1 => -1.0,
+        ContactPairSide::Collider2 => 1.0,
     };
     if destructible_body.is_dynamic() {
         return None;
@@ -630,6 +742,22 @@ fn contact_context_mappings(
     out
 }
 
+fn hardness_for_mapping(
+    mapping: ContactPairMapping,
+    context: &ContactModificationContext,
+    registry: &ContactMaterialRegistry,
+) -> f32 {
+    let material = contact_context_voxel(mapping, context, registry)
+        .map(|voxel| voxel.contact_material)
+        .unwrap_or_default();
+    registry
+        .material_hardness
+        .get(&material)
+        .copied()
+        .unwrap_or(1.0)
+        .max(0.05)
+}
+
 fn contact_context_voxel(
     mapping: ContactPairMapping,
     context: &ContactModificationContext,
@@ -641,8 +769,13 @@ fn contact_context_voxel(
         .get(&collider_key(mapping.destructible_collider))
         .and_then(|voxels| {
             voxels
-                .iter()
-                .find(|voxel| voxel.subshape == destructible_subshape)
+                .get(destructible_subshape as usize)
+                .filter(|voxel| voxel.subshape == destructible_subshape)
+                .or_else(|| {
+                    voxels
+                        .iter()
+                        .find(|voxel| voxel.subshape == destructible_subshape)
+                })
         })
         .copied()
 }

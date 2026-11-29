@@ -186,9 +186,10 @@ impl ContactWithCoulombFrictionBuilder {
             let is_new = SimdReal::from(gather![|ii| (pt_data(ii).impulse == 0.0) as u32 as Real]);
             let is_bouncy = crate::geometry::is_bouncy_simd(restitution, is_new);
 
-            // Inactive slots must not warm-start (their gathered values belong
+                // Inactive slots must not warm-start (their gathered values belong
             // to another point of the lane's manifold).
-            let warmstart_impulse = warmstart_impulse.select(active, SimdReal::zero());
+            let max_imp = SimdReal::from(gather![|ii| pt_data(ii).max_normal_impulse.unwrap_or(Real::MAX)]);
+            let warmstart_impulse = warmstart_impulse.simd_min(max_imp).select(active, SimdReal::zero());
             let warmstart_tangent_impulse =
                 warmstart_tangent_impulse.map(|x| x.select(active, SimdReal::zero()));
 
@@ -242,6 +243,7 @@ impl ContactWithCoulombFrictionBuilder {
                 out_constraint.normal_part[k].ii_torque_dir1 = ii_torque_dir1;
                 out_constraint.normal_part[k].ii_torque_dir2 = ii_torque_dir2;
                 out_constraint.normal_part[k].impulse = warmstart_impulse;
+                out_constraint.normal_part[k].max_impulse = max_imp;
                 // The accumulator is written explicitly every step: the constraint buffers are
                 // reused without zeroing (`reset_buffer_reusing`), so stale bytes survive in
                 // fields `generate` doesn't write. It starts at minus the warm-start impulse so
@@ -343,9 +345,15 @@ impl ContactWithCoulombFrictionBuilder {
                 let is_invertible = (k11 * k22 - k12 * k12)
                     .simd_gt(SimdReal::splat(BLOCK_SOLVER_MIN_CONDITION) * k11 * k22);
 
-                // Degenerate (redundant contacts) or partially-active lanes clear the block
+                // Degenerate (redundant contacts), capped breakable contacts, or partially-active lanes clear the block
                 // flag: `solve_pair` then solves the two points sequentially instead.
-                let block = is_invertible & pair_active;
+                let un_capped = out_constraint.normal_part[k0]
+                    .max_impulse
+                    .simd_ge(SimdReal::splat(Real::MAX * 0.5))
+                    & out_constraint.normal_part[k1]
+                        .max_impulse
+                        .simd_ge(SimdReal::splat(Real::MAX * 0.5));
+                let block = is_invertible & pair_active & un_capped;
                 // `k12` stays on every lane: the degraded path propagates the first point's
                 // impulse change to the second.
                 out_constraint.normal_part[k0].r_mat_elts =
@@ -413,6 +421,14 @@ impl ContactWithCoulombFrictionBuilder {
 
             // Normal part.
             {
+                // Bank the previous substep's impulse before the warm-start scaling: that full
+                // value is what the substep applied (its warm-start included), whereas the
+                // scaling only sets what this substep starts from.
+                normal_part.impulse_accumulator += normal_part.impulse;
+                let yielded = normal_part
+                    .impulse_accumulator
+                    .simd_ge(normal_part.max_impulse * SimdReal::splat(0.999));
+
                 // NOTE: `info.restitution_seed` is deliberately NOT part of the substep
                 // rhs (the speculative slack would truncate the bounce there):
                 // `Self::apply_restitution` applies it once, after all substeps.
@@ -421,8 +437,9 @@ impl ContactWithCoulombFrictionBuilder {
                 // `allowed_linear_error` is geometric slop, not a solver deadzone. A deadzone
                 // lets every loaded interface settle to its deep edge, and the accumulated
                 // penetration keeps large piles wedging and creeping instead of resting.
-                let rhs_bias =
+                let raw_rhs_bias =
                     (dist * erp_inv_dt).simd_clamp(-max_corrective_velocity, SimdReal::zero());
+                let rhs_bias = SimdReal::zero().select(yielded, raw_rhs_bias);
                 let new_rhs = rhs_wo_bias + rhs_bias;
 
                 normal_part.rhs_wo_bias = rhs_wo_bias;
@@ -431,11 +448,9 @@ impl ContactWithCoulombFrictionBuilder {
                 // the twist-friction `update`).
                 normal_part.cfm_factor =
                     cfm_factor.select(dist.simd_le(SimdReal::zero()), SimdReal::splat(1.0));
-                // Bank the previous substep's impulse before the warm-start scaling: that full
-                // value is what the substep applied (its warm-start included), whereas the
-                // scaling only sets what this substep starts from.
-                normal_part.impulse_accumulator += normal_part.impulse;
-                normal_part.impulse *= warmstart_coeff;
+                let rem =
+                    (normal_part.max_impulse - normal_part.impulse_accumulator).simd_max(SimdReal::zero());
+                normal_part.impulse = (normal_part.impulse * warmstart_coeff).simd_min(rem);
             }
 
             // tangent parts.

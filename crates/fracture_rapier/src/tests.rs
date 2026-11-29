@@ -1439,7 +1439,7 @@ fn fracture_field_stress_injection_can_split() {
     });
     world.add_destructible(family, two_node_asset(7)).unwrap();
     world.queue_fracture_field(
-        FractureField2D::stress(Vec2::new(0.5, 0.5), 0.25, Vec2::new(50.0, 0.0))
+        FractureField2D::stress(Vec2::new(0.5, 0.5), 0.25, Vec2::new(-50.0, 0.0))
             .with_family(family),
     );
 
@@ -1660,13 +1660,10 @@ fn small_debris_lod_can_be_disabled() {
         .get(&collider_key(handles.collider))
         .unwrap();
 
-    assert_eq!(voxels.len(), 2);
+    assert_eq!(voxels.len(), 1);
     assert_eq!(voxels[0].coord, fracture_core::GridCoord::new(0, 0));
-    assert_eq!(voxels[1].coord, fracture_core::GridCoord::new(1, 0));
     assert_eq!(voxels[0].node, SupportNodeId(0));
-    assert_eq!(voxels[1].node, SupportNodeId(0));
     assert_eq!(voxels[0].contact_material, 7);
-    assert_eq!(voxels[1].contact_material, 7);
     assert!(
         world
             .colliders()
@@ -1694,7 +1691,7 @@ fn small_debris_lod_requires_one_node_threshold() {
         .get(&collider_key(handles.collider))
         .unwrap();
 
-    assert_eq!(voxels.len(), 2);
+    assert_eq!(voxels.len(), 1);
     assert!(
         world
             .colliders()
@@ -1794,7 +1791,7 @@ fn stress_frame_cap_is_global_across_families() {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(10.0, 0.0),
+                    force: Vec2::new(-25.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
@@ -1807,7 +1804,7 @@ fn stress_frame_cap_is_global_across_families() {
                     ),
                     actor: FxActorId(0),
                     node: SupportNodeId(0),
-                    force: Vec2::new(10.0, 0.0),
+                    force: Vec2::new(-25.0, 0.0),
                     source: DamageSource::Stress,
                 },
             ])
@@ -1875,14 +1872,14 @@ fn stress_frame_cap_is_global_across_families() {
                     order_key: DeterministicOrderKey::new(0, 1, family, FxActorId(0), CommandId(0)),
                     actor: FxActorId(0),
                     node: SupportNodeId(1),
-                    force: Vec2::new(0.0, -4.0),
+                    force: Vec2::new(4.0, 0.0),
                     source: DamageSource::Stress,
                 },
                 StressInput {
                     order_key: DeterministicOrderKey::new(0, 1, family, FxActorId(0), CommandId(1)),
                     actor: FxActorId(0),
                     node: SupportNodeId(3),
-                    force: Vec2::new(0.0, -4.0),
+                    force: Vec2::new(4.0, 0.0),
                     source: DamageSource::Stress,
                 },
             ])
@@ -1962,24 +1959,24 @@ fn stress_input_buckets_are_deterministic_with_multiple_inputs_per_family() {
         )
     }
 
-    let unknown_family_input = stress_input(FxFamilyId(99), 0, 10.0);
+    let unknown_family_input = stress_input(FxFamilyId(99), 0, -25.0);
     let ordered = vec![
-        stress_input(FxFamilyId(1), 0, 6.0),
-        stress_input(FxFamilyId(1), 1, 4.0),
-        stress_input(FxFamilyId(2), 0, 6.0),
-        stress_input(FxFamilyId(2), 1, 4.0),
-        stress_input(FxFamilyId(3), 0, 6.0),
-        stress_input(FxFamilyId(3), 1, 4.0),
+        stress_input(FxFamilyId(1), 0, -15.0),
+        stress_input(FxFamilyId(1), 1, -10.0),
+        stress_input(FxFamilyId(2), 0, -15.0),
+        stress_input(FxFamilyId(2), 1, -10.0),
+        stress_input(FxFamilyId(3), 0, -15.0),
+        stress_input(FxFamilyId(3), 1, -10.0),
         unknown_family_input.clone(),
     ];
     let shuffled = vec![
-        stress_input(FxFamilyId(2), 1, 4.0),
+        stress_input(FxFamilyId(2), 1, -10.0),
         unknown_family_input,
-        stress_input(FxFamilyId(3), 0, 6.0),
-        stress_input(FxFamilyId(1), 1, 4.0),
-        stress_input(FxFamilyId(2), 0, 6.0),
-        stress_input(FxFamilyId(3), 1, 4.0),
-        stress_input(FxFamilyId(1), 0, 6.0),
+        stress_input(FxFamilyId(3), 0, -15.0),
+        stress_input(FxFamilyId(1), 1, -10.0),
+        stress_input(FxFamilyId(2), 0, -15.0),
+        stress_input(FxFamilyId(3), 1, -10.0),
+        stress_input(FxFamilyId(1), 0, -15.0),
     ];
     let reversed = ordered.iter().cloned().rev().collect::<Vec<_>>();
 
@@ -2859,6 +2856,7 @@ fn split_child_inherits_actual_parent_snapshot_in_multi_actor_family() {
         body1.enable_ccd(true);
     }
     let parent1_position = *world.rigid_bodies().get(actor1.body).unwrap().position();
+    let parent1_com = world.rigid_bodies().get(actor1.body).unwrap().center_of_mass();
     let parent1_linvel = world.rigid_bodies().get(actor1.body).unwrap().linvel();
     let parent1_angvel = world.rigid_bodies().get(actor1.body).unwrap().angvel();
 
@@ -2882,11 +2880,18 @@ fn split_child_inherits_actual_parent_snapshot_in_multi_actor_family() {
     let expected_child2_translation =
         parent1_position.translation + parent1_position.rotation * Vector::new(0.5, 0.0);
     assert_vector_close(child2_body.translation(), expected_child2_translation);
-    assert_vector_close(child2_body.linvel(), parent1_linvel);
+    let r2 = child2_body.center_of_mass() - parent1_com;
+    let expected_child2_linvel =
+        parent1_linvel + Vector::new(-parent1_angvel * r2.y, parent1_angvel * r2.x);
+    assert_vector_close(child2_body.linvel(), expected_child2_linvel);
+    assert!(
+        (child2_body.rotation().angle() - parent1_position.rotation.angle()).abs() < 0.0001
+    );
     assert!((child2_body.angvel() - parent1_angvel).abs() < 0.0001);
     assert!(child2_body.is_ccd_enabled());
 
     let actor0_position = *world.rigid_bodies().get(actor0.body).unwrap().position();
+    let actor0_com = world.rigid_bodies().get(actor0.body).unwrap().center_of_mass();
     let actor0_linvel = world.rigid_bodies().get(actor0.body).unwrap().linvel();
     let actor0_angvel = world.rigid_bodies().get(actor0.body).unwrap().angvel();
     let third_split = world
@@ -2909,7 +2914,13 @@ fn split_child_inherits_actual_parent_snapshot_in_multi_actor_family() {
     let expected_child3_translation =
         actor0_position.translation + actor0_position.rotation * Vector::new(-0.5, 0.0);
     assert_vector_close(child3_body.translation(), expected_child3_translation);
-    assert_vector_close(child3_body.linvel(), actor0_linvel);
+    let r3 = child3_body.center_of_mass() - actor0_com;
+    let expected_child3_linvel =
+        actor0_linvel + Vector::new(-actor0_angvel * r3.y, actor0_angvel * r3.x);
+    assert_vector_close(child3_body.linvel(), expected_child3_linvel);
+    assert!(
+        (child3_body.rotation().angle() - actor0_position.rotation.angle()).abs() < 0.0001
+    );
     assert!((child3_body.angvel() - actor0_angvel).abs() < 0.0001);
     assert!(!child3_body.is_ccd_enabled());
 }
@@ -4219,4 +4230,204 @@ fn deterministic_trace_uses_logical_body_mapping() {
         b.actor_handles(family, FxActorId(0)).unwrap().body
     );
     assert_eq!(a.sorted_actor_body_trace(), b.sorted_actor_body_trace());
+}
+
+#[test]
+fn solver_yield_cap_allows_heavy_iron_ball_plow_through_while_light_ball_rebounds() {
+    fn build_wall_world() -> FxRapierWorld2D {
+        let mut world = FxRapierWorld2D::new();
+        world.set_gravity(Vector::ZERO);
+        world.integration_parameters_mut().dt = 1.0 / 60.0;
+        world.set_stress_settings(StressSettings {
+            damage_per_overload: 10.0,
+            max_iterations: 8,
+            ..StressSettings::default()
+        });
+        world.set_quick_impact_settings(QuickImpactSettings {
+            yield_cap_enabled: true,
+            ..QuickImpactSettings::default()
+        });
+
+        let mut input = VoxelAuthoringInput::new(
+            2,
+            4,
+            1.0,
+            vec![true; 8],
+            vec![1; 8],
+            vec![5; 8],
+            (0..8).collect(),
+        );
+        input.support_node_hint = Some(vec![
+            Some(0), Some(0),
+            Some(1), Some(1),
+            Some(2), Some(2),
+            Some(3), Some(3),
+        ]);
+        input.default_bond_health = 1.0;
+        input.default_tension_limit = 8.0;
+        input.default_shear_limit = 8.0;
+        let asset = author_voxel_asset(input).unwrap();
+        world.add_destructible(FxFamilyId(1), asset).unwrap();
+        for (id, node, y) in [(1, 0, 0.5), (2, 3, 3.5)] {
+            let mut anchor = static_anchor_desc(id, node);
+            anchor.anchor = Vec2::new(1.0, y);
+            anchor.normal = Vec2::new(0.0, 1.0);
+            anchor.tension_limit = 8.0;
+            anchor.compression_limit = 8.0;
+            anchor.shear_limit = 8.0;
+            world
+                .connect_static_anchor(
+                    FxFamilyId(1),
+                    StaticAnchorConnectionDesc::new(anchor)
+                        .with_body_policy(StaticAnchorBodyPolicy::Fixed),
+                )
+                .unwrap();
+        }
+        world
+    }
+
+    let mut heavy_world = build_wall_world();
+    let heavy_ball = heavy_world.insert_rigid_body(
+        RigidBodyBuilder::dynamic()
+            .translation(Vector::new(-0.8, 2.0))
+            .linvel(Vector::new(30.0, 0.0)),
+    );
+    heavy_world.insert_collider_with_parent(
+        ColliderBuilder::ball(0.45).density(40.0).build(),
+        heavy_ball,
+    );
+
+    let mut heavy_fractured = false;
+    for _ in 0..8 {
+        let rep = heavy_world.step().unwrap();
+        if !rep.fracture_events.is_empty() || !rep.split_events.is_empty() {
+            heavy_fractured = true;
+        }
+    }
+    let heavy_body = heavy_world.rigid_bodies().get(heavy_ball).unwrap();
+    assert!(
+        heavy_fractured,
+        "heavy iron ball must fracture the brittle wall"
+    );
+    assert!(
+        heavy_body.translation().x > 2.0 && heavy_body.linvel().x > 10.0,
+        "heavy ball must punch straight through wall, got x={} vx={}",
+        heavy_body.translation().x,
+        heavy_body.linvel().x
+    );
+    assert!(
+        heavy_body.linvel().x < 30.0,
+        "heavy ball must physically lose momentum equal to fracture cap impulse"
+    );
+
+    let mut light_world = build_wall_world();
+    let light_ball = light_world.insert_rigid_body(
+        RigidBodyBuilder::dynamic()
+            .translation(Vector::new(-0.6, 2.0))
+            .linvel(Vector::new(1.0, 0.0)),
+    );
+    light_world.insert_collider_with_parent(
+        ColliderBuilder::ball(0.45).density(0.25).build(),
+        light_ball,
+    );
+    let mut light_fractured = false;
+    for _ in 0..20 {
+        let rep = light_world.step().unwrap();
+        if !rep.fracture_events.is_empty() {
+            light_fractured = true;
+        }
+    }
+    let light_body = light_world.rigid_bodies().get(light_ball).unwrap();
+    assert!(
+        !light_fractured,
+        "slow light ball below yield impulse cap must not fracture wall"
+    );
+    assert!(
+        light_body.translation().x < 0.1 && light_body.linvel().x <= 0.0,
+        "slow light ball must rebound instead of tunneling through wall, got x={} vx={}",
+        light_body.translation().x,
+        light_body.linvel().x
+    );
+}
+
+#[test]
+fn spinning_actor_split_conserves_child_rotation_and_tangential_velocity() {
+    let family = FxFamilyId(1);
+    let mut world = FxRapierWorld2D::new();
+    world.set_gravity(Vector::ZERO);
+    world
+        .add_destructible(family, four_node_line_asset())
+        .unwrap();
+    let parent = world.actor_handles(family, FxActorId(0)).unwrap();
+    let rot = 0.65f32;
+    let v_parent = Vector::new(2.0, -1.0);
+    let omega = 4.0f32;
+    {
+        let body = world.rigid_bodies_mut().get_mut(parent.body).unwrap();
+        body.set_position(Pose::from_parts(Vector::new(5.0, 3.0), Rotation::new(rot)), true);
+        body.set_linvel(v_parent, true);
+        body.set_angvel(omega, true);
+    }
+    let total_mass = world.rigid_bodies().get(parent.body).unwrap().mass();
+    let parent_com = world.rigid_bodies().get(parent.body).unwrap().center_of_mass();
+
+    let splits = world
+        .fracture_and_sync_for_test(
+            family,
+            &[break_bond_command(0, family, FxActorId(0), BondId(1))],
+        )
+        .unwrap();
+    assert_eq!(splits.len(), 1);
+    let kept = world
+        .actor_handles(family, splits[0].kept_actor)
+        .unwrap();
+    let child = world
+        .actor_handles(family, splits[0].created_children[0])
+        .unwrap();
+    let kb = world.rigid_bodies().get(kept.body).unwrap();
+    let cb = world.rigid_bodies().get(child.body).unwrap();
+
+    assert!((kb.rotation().angle() - rot).abs() < 1e-4);
+    assert!((cb.rotation().angle() - rot).abs() < 1e-4);
+    assert!((cb.angvel() - omega).abs() < 1e-4);
+    let r_c = cb.center_of_mass() - parent_com;
+    let expected_v_c = v_parent + Vector::new(-omega * r_c.y, omega * r_c.x);
+    assert_vector_close(cb.linvel(), expected_v_c);
+
+    let total_p = kb.linvel() * kb.mass() + cb.linvel() * cb.mass();
+    assert_vector_close(total_p, v_parent * total_mass);
+}
+
+#[test]
+fn greedy_rectangle_compound_merges_uniform_node_voxels_into_minimal_subshapes() {
+    let mut input = VoxelAuthoringInput::new(
+        8,
+        8,
+        1.0,
+        vec![true; 64],
+        vec![1; 64],
+        vec![7; 64],
+        (0..64).collect(),
+    );
+    input.support_node_hint = Some(vec![Some(0); 64]);
+    let asset = author_voxel_asset(input).unwrap();
+
+    let mut world = FxRapierWorld2D::new();
+    world.set_lod_settings(ColliderLodSettings::disabled());
+    world.add_destructible(FxFamilyId(1), asset).unwrap();
+
+    let handles = world.actor_handles(FxFamilyId(1), FxActorId(0)).unwrap();
+    let collider = world.colliders().get(handles.collider).unwrap();
+    let compound = collider.shape().as_compound().expect("expected compound shape");
+    assert_eq!(
+        compound.shapes().len(),
+        1,
+        "uniform 8x8 single-node grid must greedy-merge into 1 cuboid subshape"
+    );
+    let body = world.rigid_bodies().get(handles.body).unwrap();
+    assert!(
+        (body.mass() - 64.0).abs() < 0.05,
+        "collider density must produce exact 64.0 voxel mass without double-counting, got {}",
+        body.mass()
+    );
 }

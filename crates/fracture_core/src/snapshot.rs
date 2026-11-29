@@ -67,7 +67,10 @@ impl FxAsset {
     }
 
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, FxCoreSnapshotError> {
-        let (mode, payload) = unwrap_payload(bytes, MAGIC_ASSET)?;
+        let (mode, flags, payload) = unwrap_payload_with_flags(bytes, MAGIC_ASSET)?;
+        if flags != 0 {
+            return Err(FxCoreSnapshotError::UnsupportedFlags(flags));
+        }
         let mut reader = Reader::new(payload);
         let asset = read_asset_payload(&mut reader)?;
         reader.finish()?;
@@ -81,14 +84,30 @@ impl FxAsset {
 impl FxFamily {
     pub fn to_snapshot_bytes(&self, mode: SnapshotMode) -> Result<Vec<u8>, FxCoreSnapshotError> {
         let mut payload = Writer::new();
+        let has_dead = self.has_dead_voxels();
         write_family_payload(&mut payload, self)?;
-        Ok(wrap_payload(MAGIC_FAMILY, mode, 0, payload.into_inner()))
+        if has_dead {
+            payload.vec_len(self.alive_voxels.len())?;
+            for &word in &self.alive_voxels {
+                payload.u32((word & 0xffff_ffff) as u32);
+                payload.u32((word >> 32) as u32);
+            }
+        }
+        Ok(wrap_payload(
+            MAGIC_FAMILY,
+            mode,
+            u32::from(has_dead),
+            payload.into_inner(),
+        ))
     }
 
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, FxCoreSnapshotError> {
-        let (_mode, payload) = unwrap_payload(bytes, MAGIC_FAMILY)?;
+        let (_mode, flags, payload) = unwrap_payload_with_flags(bytes, MAGIC_FAMILY)?;
+        if (flags & !1) != 0 {
+            return Err(FxCoreSnapshotError::UnsupportedFlags(flags));
+        }
         let mut reader = Reader::new(payload);
-        let family = read_family_payload(&mut reader)?;
+        let family = read_family_payload_with_flags(&mut reader, (flags & 1) != 0)?;
         reader.finish()?;
         validate_family_snapshot(&family)?;
         Ok(family)
@@ -293,7 +312,7 @@ pub(crate) fn read_asset_payload(reader: &mut Reader<'_>) -> Result<FxAsset, FxC
     }
     internal_bonds.sort_by_key(|bond| bond.id);
 
-    let asset = FxAsset {
+    let mut asset = FxAsset {
         id,
         voxel_size,
         occupancy,
@@ -301,7 +320,11 @@ pub(crate) fn read_asset_payload(reader: &mut Reader<'_>) -> Result<FxAsset, FxC
         chunks,
         internal_bonds,
         voxel_to_node,
+        node_bond_offsets: Vec::new(),
+        node_bond_ids: Vec::new(),
+        coarse_cluster_of_node: Vec::new(),
     };
+    asset.rebuild_caches();
     asset.validate()?;
     validate_asset_finite(&asset)?;
     Ok(asset)
@@ -386,13 +409,22 @@ pub(crate) fn write_family_payload(
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn read_family_payload(
     reader: &mut Reader<'_>,
+) -> Result<FxFamily, FxCoreSnapshotError> {
+    read_family_payload_with_flags(reader, false)
+}
+
+pub(crate) fn read_family_payload_with_flags(
+    reader: &mut Reader<'_>,
+    has_alive_mask: bool,
 ) -> Result<FxFamily, FxCoreSnapshotError> {
     let id = FxFamilyId(reader.u32("family.id")?);
     let next_actor_id = reader.u32("family.next_actor_id")?;
     let next_event_id = reader.u32("family.next_event_id")?;
-    let asset = read_asset_payload(reader)?;
+    let asset = std::sync::Arc::new(read_asset_payload(reader)?);
 
     let mut actors = BTreeMap::new();
     for _ in 0..reader.len("family.actors")? {
@@ -509,9 +541,31 @@ pub(crate) fn read_family_payload(
         }
     }
 
+    let (alive_voxels, node_alive_counts) = if has_alive_mask {
+        let word_count = reader.len("family.alive_voxels")?;
+        let expected_words = asset.occupancy.cells.len().div_ceil(64);
+        if word_count != expected_words {
+            return Err(FxCoreSnapshotError::StateMismatch(
+                "alive_voxels word count mismatch",
+            ));
+        }
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            let lo = reader.u32("alive_voxels.lo")? as u64;
+            let hi = reader.u32("alive_voxels.hi")? as u64;
+            words.push(lo | (hi << 32));
+        }
+        let counts = compute_node_alive_counts(&asset, &words);
+        (words, counts)
+    } else {
+        init_alive_mask_from_asset(&asset)
+    };
+
     let family = FxFamily {
         id,
         asset,
+        alive_voxels,
+        node_alive_counts,
         actors,
         node_owner,
         node_states,
@@ -542,18 +596,21 @@ fn validate_family_snapshot(family: &FxFamily) -> Result<(), FxCoreSnapshotError
             "bond state count mismatch",
         ));
     }
-    let node_ids = family
+    let live_node_ids = family
         .asset
         .support_nodes
         .iter()
-        .map(|node| node.id)
+        .enumerate()
+        .filter(|(idx, _)| family.node_alive_counts.get(*idx).copied().unwrap_or(0) > 0)
+        .map(|(_, node)| node.id)
         .collect::<BTreeSet<_>>();
-    if family.node_states.keys().copied().collect::<BTreeSet<_>>() != node_ids {
+    let node_ids = &live_node_ids;
+    if family.node_states.keys().copied().collect::<BTreeSet<_>>() != *node_ids {
         return Err(FxCoreSnapshotError::StateMismatch(
             "node state keys mismatch",
         ));
     }
-    if family.node_owner.keys().copied().collect::<BTreeSet<_>>() != node_ids {
+    if family.node_owner.keys().copied().collect::<BTreeSet<_>>() != *node_ids {
         return Err(FxCoreSnapshotError::StateMismatch(
             "node owner keys mismatch",
         ));
@@ -878,10 +935,22 @@ pub(crate) fn wrap_payload(
     out
 }
 
+#[cfg(test)]
 pub(crate) fn unwrap_payload<'a>(
     bytes: &'a [u8],
     magic: [u8; 8],
 ) -> Result<(SnapshotMode, &'a [u8]), FxCoreSnapshotError> {
+    let (mode, flags, payload) = unwrap_payload_with_flags(bytes, magic)?;
+    if flags != 0 {
+        return Err(FxCoreSnapshotError::UnsupportedFlags(flags));
+    }
+    Ok((mode, payload))
+}
+
+pub(crate) fn unwrap_payload_with_flags<'a>(
+    bytes: &'a [u8],
+    magic: [u8; 8],
+) -> Result<(SnapshotMode, u32, &'a [u8]), FxCoreSnapshotError> {
     if bytes.len() < HEADER_LEN {
         return Err(FxCoreSnapshotError::UnexpectedEof("header"));
     }
@@ -903,9 +972,6 @@ pub(crate) fn unwrap_payload<'a>(
         return Err(FxCoreSnapshotError::UnsupportedFlags(bytes[13] as u32));
     }
     let flags = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    if flags != 0 {
-        return Err(FxCoreSnapshotError::UnsupportedFlags(flags));
-    }
     let payload_len = u64::from_le_bytes([
         bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25],
     ]) as usize;
@@ -922,7 +988,7 @@ pub(crate) fn unwrap_payload<'a>(
     if checksum(payload) != expected_checksum {
         return Err(FxCoreSnapshotError::PayloadChecksumMismatch);
     }
-    Ok((mode, payload))
+    Ok((mode, flags, payload))
 }
 
 fn checked_cell_count(width: u32, height: u32) -> Result<usize, FxCoreSnapshotError> {
@@ -1295,7 +1361,8 @@ mod tests {
             .unwrap();
         let digest = family.deterministic_state_digest();
         let mut digest_probe = family.clone();
-        digest_probe.asset.internal_bonds[0].compression_limit = 19.0;
+        std::sync::Arc::make_mut(&mut digest_probe.asset).internal_bonds[0].compression_limit =
+            19.0;
         assert_ne!(digest_probe.deterministic_state_digest(), digest);
         let mut digest_probe = family.clone();
         digest_probe

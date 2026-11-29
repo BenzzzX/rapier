@@ -72,6 +72,8 @@ pub struct ModifiableManifold<'a> {
     pub solver_contacts: &'a mut SolverContacts,
     /// Per-contact friction overrides indexed by the original solver-contact order.
     pub contact_friction_overrides: &'a mut [Option<Real>; crate::math::MAX_MANIFOLD_POINTS],
+    /// Per-contact maximum normal impulse caps indexed by the original solver-contact order.
+    pub contact_max_normal_impulses: &'a mut [Option<Real>; crate::math::MAX_MANIFOLD_POINTS],
     /// Bit `k` requests sliding for an exact point contact at vertex `k` of
     /// this 2D soft-mesh element. Interior contacts keep their own friction.
     #[cfg(feature = "dim2")]

@@ -626,6 +626,7 @@ pub(super) fn process_pair(
             for sc in &manifold.data.solver_contacts {
                 let cid = (sc.contact_id[0] & !crate::geometry::contact_pair::NEW_CONTACT_BIT) as usize;
                 manifold.points[cid].data.friction_override = None;
+                manifold.points[cid].data.max_normal_impulse = None;
             }
 
             // Apply the user-defined contact modification.
@@ -638,6 +639,7 @@ pub(super) fn process_pair(
                     contact_ids[index] = (sc.contact_id[0] & !crate::geometry::contact_pair::NEW_CONTACT_BIT) as usize;
                 }
                 let mut contact_friction_overrides = [None; MAX_MANIFOLD_POINTS];
+                let mut contact_max_normal_impulses = [None; MAX_MANIFOLD_POINTS];
                 #[cfg(feature = "dim2")]
                 let mut soft_sliding_vertices = 0u8;
                 #[cfg(all(feature = "dim2", feature = "experimental-soft-conveyor"))]
@@ -658,6 +660,7 @@ pub(super) fn process_pair(
                         manifold,
                         solver_contacts: &mut modifiable_solver_contacts,
                         contact_friction_overrides: &mut contact_friction_overrides,
+                        contact_max_normal_impulses: &mut contact_max_normal_impulses,
                         #[cfg(feature = "dim2")]
                         soft_sliding_vertices: &mut soft_sliding_vertices,
                         #[cfg(all(feature = "dim2", feature = "experimental-soft-conveyor"))]
@@ -673,6 +676,9 @@ pub(super) fn process_pair(
 
                 for (index, cid) in contact_ids.into_iter().take(contact_count).enumerate() {
                     manifold.points[cid].data.friction_override = contact_friction_overrides[index];
+                    manifold.points[cid].data.max_normal_impulse = contact_max_normal_impulses[index]
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.max(0.0));
                 }
                 manifold.data.solver_contacts = modifiable_solver_contacts;
                 #[cfg(feature = "dim2")]

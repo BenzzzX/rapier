@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fracture_core::{
-    CommandId, ConnectionError, ConnectionId, DamageInput, DamageSource, DeterministicOrderKey,
+    CommandId, ConnectionError, ConnectionId, DamageSource, DeterministicOrderKey,
     DynamicConnectionPolicy, ExternalBondId, FractureCommand, FractureTarget, FxActorId, FxFamily,
     FxFamilyId, GridCoord, MergeActorsResult, SplitEvent, StressBaselineEdge2D,
     StressBaselineTarget2D, StressContext2D, StressFractureCommandGroup, StressInput,
     StressLoadBaseline2D, StressProfile, StressSettings, StressSolver2D, SupportNodeId, Vec2,
-    apply_fracture_commands, generate_damage_commands,
+    apply_fracture_commands,
     snapshot::{SnapshotMode, encode_family_snapshot, restore_family_snapshot},
     sort_fracture_commands, sort_stress_fracture_command_groups, split_dirty_actors,
 };
@@ -332,6 +332,7 @@ fn field_weight(distance: f32, radius: f32) -> f32 {
 
 fn actor_contact_metadata(
     actor: &fracture_core::FxActor,
+    family: &FxFamily,
     asset: &AuthoredVoxelAsset,
     lod: ColliderLodSettings,
 ) -> DestructibleActorContactMetadata {
@@ -339,7 +340,12 @@ fn actor_contact_metadata(
         .owned_nodes
         .iter()
         .filter_map(|node| asset.core().node(*node))
-        .map(|node| node.voxels.len())
+        .map(|node| {
+            node.voxels
+                .iter()
+                .filter(|c| family.is_voxel_alive(**c))
+                .count()
+        })
         .sum::<usize>();
     let support_nodes = actor.owned_nodes.len();
     DestructibleActorContactMetadata {
@@ -533,6 +539,101 @@ impl FxRapierWorld2D {
         self.tick
     }
 
+    pub fn allocate_family_id(&mut self) -> FxFamilyId {
+        self.allocate_generated_family_id()
+    }
+
+    pub fn encode_families_deterministic_bytes(&self) -> Result<Vec<u8>, FxRapierError> {
+        let mut out = Vec::new();
+        let write_u8 = |buf: &mut Vec<u8>, v: u8| buf.push(v);
+        let write_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let write_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        let canon_f32_bits = |v: f32| -> u32 {
+            if v == 0.0 {
+                0.0f32.to_bits()
+            } else if v.is_nan() {
+                0x7fc0_0000
+            } else {
+                v.to_bits()
+            }
+        };
+
+        out.extend_from_slice(b"AFXDET01");
+        write_u64(&mut out, self.tick);
+        write_u32(&mut out, self.next_generated_family_id);
+        write_u32(&mut out, self.families.len() as u32);
+        for (family_id, entry) in &self.families {
+            write_u32(&mut out, family_id.0);
+            let asset_bytes = entry
+                .asset()
+                .to_snapshot_bytes()
+                .map_err(FxRapierSnapshotError::Voxel)?;
+            write_u32(&mut out, asset_bytes.len() as u32);
+            out.extend_from_slice(&asset_bytes);
+            let core_bytes = fracture_core::snapshot::encode_family_snapshot(
+                entry.family(),
+                SnapshotMode::Deterministic,
+            )
+            .map_err(FxRapierSnapshotError::Core)?;
+            write_u32(&mut out, core_bytes.len() as u32);
+            out.extend_from_slice(&core_bytes);
+            write_u32(&mut out, entry.physics.len() as u32);
+            for (actor_id, state) in &entry.physics {
+                write_u32(&mut out, actor_id.0);
+                write_u32(&mut out, canon_f32_bits(state.body_local_origin_in_asset.x));
+                write_u32(&mut out, canon_f32_bits(state.body_local_origin_in_asset.y));
+                let pos = self.bodies.get(state.handles.body).map(|b| *b.position());
+                write_u8(&mut out, u8::from(pos.is_some()));
+                if let Some(p) = pos {
+                    write_u32(&mut out, canon_f32_bits(p.translation.x));
+                    write_u32(&mut out, canon_f32_bits(p.translation.y));
+                    write_u32(&mut out, canon_f32_bits(p.rotation.angle()));
+                }
+            }
+        }
+        write_u32(&mut out, self.static_anchor_policies.len() as u32);
+        for ((family_id, bond_id), policy) in &self.static_anchor_policies {
+            write_u32(&mut out, family_id.0);
+            write_u32(&mut out, bond_id.0);
+            let tag = match policy {
+                StaticAnchorBodyPolicy::Preserve => 0u8,
+                StaticAnchorBodyPolicy::Fixed => 1u8,
+                StaticAnchorBodyPolicy::KinematicVelocityBased => 2u8,
+            };
+            write_u8(&mut out, tag);
+        }
+        write_u32(&mut out, self.prestress_baselines.len() as u32);
+        for (family_id, baseline) in &self.prestress_baselines {
+            let snap = prestress_baseline_to_snapshot(*family_id, baseline);
+            write_u32(&mut out, snap.family.0);
+            write_u64(&mut out, snap.topology_signature);
+            write_u32(&mut out, canon_f32_bits(snap.gravity[0]));
+            write_u32(&mut out, canon_f32_bits(snap.gravity[1]));
+            write_u32(&mut out, snap.loads.len() as u32);
+            for load in &snap.loads {
+                match load.target {
+                    crate::snapshot::PrestressBaselineTargetSnapshot::Bond(id) => {
+                        write_u8(&mut out, 0);
+                        write_u32(&mut out, id.0);
+                    }
+                    crate::snapshot::PrestressBaselineTargetSnapshot::ExternalBond(id) => {
+                        write_u8(&mut out, 1);
+                        write_u32(&mut out, id.0);
+                    }
+                    crate::snapshot::PrestressBaselineTargetSnapshot::Connection(id) => {
+                        write_u8(&mut out, 2);
+                        write_u32(&mut out, id.0);
+                    }
+                }
+                write_u32(&mut out, canon_f32_bits(load.node_a_force[0]));
+                write_u32(&mut out, canon_f32_bits(load.node_a_force[1]));
+                write_u32(&mut out, canon_f32_bits(load.node_b_force[0]));
+                write_u32(&mut out, canon_f32_bits(load.node_b_force[1]));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn snapshot(&self) -> Result<Vec<u8>, FxRapierError> {
         ensure_snapshot_mode_available(self.snapshot_mode)?;
         ensure_deterministic_lod_disabled(self.snapshot_mode, self.lod_settings)?;
@@ -641,6 +742,61 @@ impl FxRapierWorld2D {
         self.hooks.quick_impact_settings()
     }
 
+    pub fn contact_hooks(&self) -> &FxContactHooks {
+        &self.hooks
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        !self.families.is_empty()
+            || !self.fracture_fields.is_empty()
+            || !self.pending_field_fracture_commands.is_empty()
+    }
+
+    pub fn collider_owner(&self, collider: ColliderHandle) -> Option<(FxFamilyId, FxActorId)> {
+        self.hooks.collider_actor(collider)
+    }
+
+    pub fn collect_live_handles(
+        &self,
+        out_bodies: &mut Vec<RigidBodyHandle>,
+        out_colliders: &mut Vec<ColliderHandle>,
+    ) {
+        out_bodies.clear();
+        out_colliders.clear();
+        for entry in self.families.values() {
+            for actor_state in entry.physics.values() {
+                out_bodies.push(actor_state.handles.body);
+                out_colliders.push(actor_state.handles.collider);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn swap_external_physics_sets(
+        &mut self,
+        gravity: &mut Vector,
+        integration_parameters: &mut IntegrationParameters,
+        islands: &mut IslandManager,
+        broad_phase: &mut BroadPhaseBvh,
+        narrow_phase: &mut NarrowPhase,
+        bodies: &mut RigidBodySet,
+        colliders: &mut ColliderSet,
+        impulse_joints: &mut ImpulseJointSet,
+        multibody_joints: &mut MultibodyJointSet,
+        soft_bodies: &mut SoftBodySet,
+    ) {
+        std::mem::swap(&mut self.gravity, gravity);
+        std::mem::swap(&mut self.integration_parameters, integration_parameters);
+        std::mem::swap(&mut self.islands, islands);
+        std::mem::swap(&mut self.broad_phase, broad_phase);
+        std::mem::swap(&mut self.narrow_phase, narrow_phase);
+        std::mem::swap(&mut self.bodies, bodies);
+        std::mem::swap(&mut self.colliders, colliders);
+        std::mem::swap(&mut self.impulse_joints, impulse_joints);
+        std::mem::swap(&mut self.multibody_joints, multibody_joints);
+        std::mem::swap(&mut self.soft_bodies, soft_bodies);
+    }
+
     #[cfg(test)]
     pub(crate) fn suppress_tunnel_window_active_for_test(
         &self,
@@ -725,6 +881,72 @@ impl FxRapierWorld2D {
         Ok(())
     }
 
+    pub fn remove_destructible_voxels(
+        &mut self,
+        family_id: FxFamilyId,
+        coords: &[GridCoord],
+    ) -> Result<(usize, Vec<FxFamilyDelta>), FxRapierError> {
+        if coords.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let parent_snapshots = self.snapshot_family_bodies(family_id);
+        let (removed, split_events) = {
+            let entry = self
+                .families
+                .get_mut(&family_id)
+                .ok_or(FxRapierError::UnknownFamily(family_id))?;
+            let removed = entry.family_mut().remove_voxels(coords);
+            if removed == 0 {
+                return Ok((0, Vec::new()));
+            }
+            let split_events = split_dirty_actors(entry.family_mut());
+            (removed, split_events)
+        };
+        self.invalidate_prestress_baseline(family_id);
+        let deltas = if !split_events.is_empty() {
+            let (_report, deltas) = self.sync_split_family_actors_promoting_children(
+                family_id,
+                &parent_snapshots,
+                &split_events,
+            )?;
+            deltas
+        } else {
+            let actor_ids = self
+                .families
+                .get(&family_id)
+                .map(|entry| entry.physics.keys().copied().collect::<Vec<_>>())
+                .unwrap_or_default();
+            for actor_id in actor_ids {
+                let has_live = self
+                    .families
+                    .get(&family_id)
+                    .and_then(|entry| {
+                        let fam = entry.family();
+                        let act = fam.actor(actor_id)?;
+                        Some(
+                            act.owned_nodes
+                                .iter()
+                                .any(|n| fam.alive_voxels_of_node(*n).next().is_some()),
+                        )
+                    })
+                    .unwrap_or(false);
+                if !has_live {
+                    self.remove_actor_handles(family_id, actor_id);
+                } else {
+                    let _ = self.rebuild_actor_collider_preserving_body(
+                        family_id,
+                        actor_id,
+                        parent_snapshots.get(&actor_id).copied(),
+                        false,
+                    )?;
+                }
+            }
+            self.reconcile_static_anchor_body_policies(family_id)?;
+            Vec::new()
+        };
+        Ok((removed, deltas))
+    }
+
     pub fn update_destructible_from_voxels(
         &mut self,
         family_id: FxFamilyId,
@@ -792,6 +1014,13 @@ impl FxRapierWorld2D {
         self.families
             .get(&family)
             .and_then(|entry| entry.physics.get(&actor).map(|state| state.handles))
+    }
+
+    pub fn actor_body_local_origin(&self, family_id: FxFamilyId, actor_id: FxActorId) -> Option<Vec2> {
+        self.families
+            .get(&family_id)
+            .and_then(|entry| entry.physics.get(&actor_id))
+            .map(|state| state.body_local_origin_in_asset)
     }
 
     pub fn actor_handles_result(
@@ -1070,6 +1299,7 @@ impl FxRapierWorld2D {
             family_id,
             result.kept_actor,
             Some(merged_snapshot),
+            false,
         )?;
         self.set_actor_total_mass(family_id, result.kept_actor, mass_a + mass_b)?;
         self.set_actor_world_center_of_mass(
@@ -1086,30 +1316,23 @@ impl FxRapierWorld2D {
         Ok(self.step_with_diagnostics()?.into_report())
     }
 
-    pub fn step_with_diagnostics(&mut self) -> Result<FxStepWithDiagnostics, FxRapierError> {
+    pub fn pre_step_prepare(&mut self, dt: f32) -> Result<(), FxRapierError> {
         let family_ids = self.families.keys().copied().collect::<Vec<_>>();
         for family_id in family_ids {
             self.sync_family_actors(family_id)?;
         }
 
+        self.hooks
+            .registry()
+            .write()
+            .expect("contact material registry poisoned")
+            .dt = dt;
         self.hooks.begin_step(self.tick);
         self.hooks.clear_pre_solver_contact_cache();
-        self.pipeline.step(
-            self.gravity,
-            &self.integration_parameters,
-            &mut self.islands,
-            &mut self.broad_phase,
-            &mut self.narrow_phase,
-            &mut self.bodies,
-            &mut self.colliders,
-            &mut self.impulse_joints,
-            &mut self.multibody_joints,
-            &mut self.soft_bodies,
-            &mut self.ccd_solver,
-            &self.hooks,
-            &(),
-        );
+        Ok(())
+    }
 
+    pub fn post_step_fracture(&mut self) -> Result<FxStepWithDiagnostics, FxRapierError> {
         let families = self
             .families
             .iter()
@@ -1141,6 +1364,7 @@ impl FxRapierWorld2D {
             self.tick,
             self.integration_parameters.dt,
             &self.impulse_joints,
+            &self.bodies,
             &self.body_actors,
             &families,
         );
@@ -1175,6 +1399,26 @@ impl FxRapierWorld2D {
             report,
             diagnostics,
         })
+    }
+
+    pub fn step_with_diagnostics(&mut self) -> Result<FxStepWithDiagnostics, FxRapierError> {
+        self.pre_step_prepare(self.integration_parameters.dt)?;
+        self.pipeline.step(
+            self.gravity,
+            &self.integration_parameters,
+            &mut self.islands,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulse_joints,
+            &mut self.multibody_joints,
+            &mut self.soft_bodies,
+            &mut self.ccd_solver,
+            &self.hooks,
+            &(),
+        );
+        self.post_step_fracture()
     }
 
     fn apply_step_stress_inputs(
@@ -1424,8 +1668,9 @@ impl FxRapierWorld2D {
                     return Err(FxRapierError::UnknownFamily(family_id));
                 };
                 let context = self.stress_context_for_family(family_id, entry);
-                let mut damage_inputs = Vec::new();
+                let mut node_world_pos = BTreeMap::new();
                 for node_context in &context.nodes {
+                    node_world_pos.insert(node_context.node, node_context.position);
                     let Some(actor) = entry.family().node_owner(node_context.node) else {
                         continue;
                     };
@@ -1442,47 +1687,97 @@ impl FxRapierWorld2D {
                         mode: field.mode,
                         weight,
                     });
-                    match field.mode {
-                        FractureFieldMode::Stress => {
-                            report.stress_inputs.push(StressInput {
-                                order_key: DeterministicOrderKey::new(
-                                    self.tick,
-                                    30,
-                                    family_id,
-                                    actor,
-                                    CommandId(stress_command_id),
-                                ),
+                    if matches!(field.mode, FractureFieldMode::Stress) {
+                        report.stress_inputs.push(StressInput {
+                            order_key: DeterministicOrderKey::new(
+                                self.tick,
+                                30,
+                                family_id,
                                 actor,
-                                node: node_context.node,
-                                force: field.force * weight,
-                                source: field.source,
-                            });
-                            stress_command_id += 1;
-                        }
-                        FractureFieldMode::DirectDamage => {
-                            damage_inputs.push(DamageInput {
-                                order_key: DeterministicOrderKey::new(
-                                    self.tick,
-                                    2,
-                                    family_id,
-                                    actor,
-                                    CommandId(damage_command_id),
-                                ),
-                                actor,
-                                target: FractureTarget::Node(node_context.node),
-                                health_loss: field.health_loss * weight,
-                                effective_length_loss: field.effective_length_loss * weight,
-                                source: field.source,
-                                position: field.center,
-                                radius: field.radius,
-                            });
-                            damage_command_id += 1;
-                        }
+                                CommandId(stress_command_id),
+                            ),
+                            actor,
+                            node: node_context.node,
+                            force: field.force * weight,
+                            source: field.source,
+                        });
+                        stress_command_id += 1;
                     }
                 }
-                if !damage_inputs.is_empty() {
-                    pending_field_fracture_commands
-                        .extend(generate_damage_commands(entry.family(), &damage_inputs));
+                if matches!(field.mode, FractureFieldMode::DirectDamage) {
+                    let family = entry.family();
+                    for bond in family.asset().internal_bonds() {
+                        let Some(state) = family.bond_state(bond.id) else {
+                            continue;
+                        };
+                        if state.is_broken() {
+                            continue;
+                        }
+                        let Some(actor) = family.node_owner(bond.node_a) else {
+                            continue;
+                        };
+                        let (Some(&pa), Some(&pb)) = (
+                            node_world_pos.get(&bond.node_a),
+                            node_world_pos.get(&bond.node_b),
+                        ) else {
+                            continue;
+                        };
+                        let centroid = (pa + pb) * 0.5;
+                        let dist = (centroid - field.center)
+                            .length()
+                            .min((pa - field.center).length())
+                            .min((pb - field.center).length());
+                        if dist > field.radius {
+                            continue;
+                        }
+                        let w = field_weight(dist, field.radius);
+                        pending_field_fracture_commands.push(FractureCommand {
+                            order_key: DeterministicOrderKey::new(
+                                self.tick,
+                                2,
+                                family_id,
+                                actor,
+                                CommandId(damage_command_id),
+                            ),
+                            actor,
+                            target: FractureTarget::Bond(bond.id),
+                            health_loss: (field.health_loss * w).max(0.0),
+                            effective_length_loss: (field.effective_length_loss * w).max(0.0),
+                            source: field.source,
+                        });
+                        damage_command_id += 1;
+                    }
+                    for (_, bond) in family.external_bonds() {
+                        if bond.runtime.is_broken() {
+                            continue;
+                        }
+                        let Some(actor) = family.node_owner(bond.node) else {
+                            continue;
+                        };
+                        let Some(&p) = node_world_pos.get(&bond.node) else {
+                            continue;
+                        };
+                        let dist = (p - field.center).length();
+                        if dist > field.radius {
+                            continue;
+                        }
+                        let w = field_weight(dist, field.radius);
+                        pending_field_fracture_commands.push(FractureCommand {
+                            order_key: DeterministicOrderKey::new(
+                                self.tick,
+                                2,
+                                family_id,
+                                actor,
+                                CommandId(damage_command_id),
+                            ),
+                            actor,
+                            target: FractureTarget::ExternalBond(bond.id),
+                            health_loss: (field.health_loss * w).max(0.0),
+                            effective_length_loss: (field.effective_length_loss * w).max(0.0),
+                            source: field.source,
+                        });
+                        damage_command_id += 1;
+                    }
                 }
             }
         }
@@ -1555,6 +1850,114 @@ impl FxRapierWorld2D {
             report,
             diagnostics,
         })
+    }
+
+    pub fn apply_fracture_commands_promoting_children(
+        &mut self,
+        family_id: FxFamilyId,
+        commands: &[FractureCommand],
+    ) -> Result<(FxStepWithDiagnostics, Vec<FxFamilyDelta>), FxRapierError> {
+        self.sync_family_actors(family_id)?;
+        let parent_snapshots = self.snapshot_family_bodies(family_id);
+        let (fracture_events, split_events) = {
+            let Some(entry) = self.families.get_mut(&family_id) else {
+                return Err(FxRapierError::UnknownFamily(family_id));
+            };
+            let fracture_events = apply_fracture_commands(entry.family_mut(), commands);
+            let split_events = split_dirty_actors(entry.family_mut());
+            (fracture_events, split_events)
+        };
+        if !fracture_events.is_empty() || !split_events.is_empty() {
+            self.invalidate_prestress_baseline(family_id);
+        }
+        let mut report = FxStepReport {
+            fracture_events: fracture_events.clone(),
+            split_events: split_events.clone(),
+            ..FxStepReport::default()
+        };
+        let mut diagnostics = FxStepDiagnostics::default();
+        let deltas = if !split_events.is_empty() {
+            let (sync_report, deltas) = self.sync_split_family_actors_promoting_children(
+                family_id,
+                &parent_snapshots,
+                &split_events,
+            )?;
+            report.impulse_joint_handle_replacements.extend(
+                sync_report
+                    .impulse_joint_handle_replacements
+                    .iter()
+                    .copied(),
+            );
+            diagnostics.physics_sync.absorb(sync_report);
+            deltas
+        } else {
+            self.reconcile_static_anchor_body_policies(family_id)?;
+            if !fracture_events.is_empty() {
+                vec![self.family_delta_for_state(
+                    FxFamilyDeltaKind::Updated,
+                    FxFamilyId(0),
+                    family_id,
+                )?]
+            } else {
+                Vec::new()
+            }
+        };
+        diagnostics.budget = Some(self.performance_budget_report());
+        Ok((
+            FxStepWithDiagnostics {
+                report,
+                diagnostics,
+            },
+            deltas,
+        ))
+    }
+
+    pub fn recenter_single_actor_local_origin(
+        &mut self,
+        family_id: FxFamilyId,
+        new_local_origin_in_asset: Vec2,
+    ) -> Result<Pose, FxRapierError> {
+        if !new_local_origin_in_asset.x.is_finite() || !new_local_origin_in_asset.y.is_finite() {
+            return Err(FxRapierError::InvalidVoxelUpdate);
+        }
+        self.sync_family_actors(family_id)?;
+        let actor_id = {
+            let entry = self
+                .families
+                .get(&family_id)
+                .ok_or(FxRapierError::UnknownFamily(family_id))?;
+            let mut ids = entry.physics.keys().copied();
+            let first = ids.next().ok_or(FxRapierError::UnknownActor {
+                family: family_id,
+                actor: FxActorId(0),
+            })?;
+            if ids.next().is_some() {
+                return Err(FxRapierError::InvalidVoxelUpdate);
+            }
+            first
+        };
+        let snapshots = self.snapshot_family_bodies(family_id);
+        let mut updated = snapshots
+            .get(&actor_id)
+            .copied()
+            .ok_or(FxRapierError::UnknownActor {
+                family: family_id,
+                actor: actor_id,
+            })?;
+        let delta_asset = new_local_origin_in_asset - updated.body_local_origin_in_asset;
+        let delta_world = updated.position.rotation * Vector::new(delta_asset.x, delta_asset.y);
+        updated.position = Pose::from_parts(
+            updated.position.translation + delta_world,
+            updated.position.rotation,
+        );
+        updated.body_local_origin_in_asset = new_local_origin_in_asset;
+        let _ = self.rebuild_actor_collider_preserving_body(
+            family_id,
+            actor_id,
+            Some(updated),
+            false,
+        )?;
+        Ok(updated.position)
     }
 
     pub fn apply_fracture_commands_to_family(
@@ -2165,7 +2568,7 @@ impl FxRapierWorld2D {
                             family: *family_id,
                             actor: *actor_id,
                         },
-                        actor_contact_metadata(actor, entry.asset(), lod_settings),
+                        actor_contact_metadata(actor, entry.family(), entry.asset(), lod_settings),
                     )
                 })
             })
@@ -2309,6 +2712,7 @@ impl FxRapierWorld2D {
                     .unwrap_or_default();
                 let expected_voxels = actor_collider_build(
                     actor,
+                    entry.family(),
                     entry.asset(),
                     state.body_local_origin_in_asset,
                     properties,
@@ -2584,6 +2988,7 @@ impl FxRapierWorld2D {
                     family_id,
                     actor,
                     parent_snapshots.get(&actor).copied(),
+                    true,
                 )? {
                     report.rebuilt_colliders += 1;
                     report.record_kind(kind);
@@ -2888,6 +3293,7 @@ impl FxRapierWorld2D {
         let local_origin = actor.local_com;
         let Some(collider_build) = actor_collider_build(
             actor,
+            entry.family(),
             entry.asset(),
             local_origin,
             properties,
@@ -2896,34 +3302,49 @@ impl FxRapierWorld2D {
             return Ok(None);
         };
         let kind = collider_build.kind;
-        let body = self
-            .bodies
-            .insert(actor_body_builder_at(actor, body_translation));
+        let yield_forces = collect_subshape_yield_forces(entry.family(), &collider_build.voxels);
+        let mut body_builder = actor_body_builder_at(actor, body_translation);
         if let Some(snapshot) = inherited {
-            apply_body_dynamic_state(self.bodies.get_mut(body).expect("inserted body"), snapshot);
+            body_builder = body_builder.rotation(snapshot.position.rotation.angle());
         }
+        let body = self.bodies.insert(body_builder);
         let collider = self.colliders.insert_with_parent(
             collider_build.builder.build(),
             body,
             &mut self.bodies,
         );
+        if let Some(snapshot) = inherited {
+            let mut child_snapshot = snapshot;
+            if let Some(body_ref) = self.bodies.get(body) {
+                let r = body_ref.center_of_mass() - snapshot.world_center_of_mass;
+                child_snapshot.linvel = snapshot.linvel
+                    + Vector::new(-snapshot.angvel * r.y, snapshot.angvel * r.x);
+            }
+            apply_body_dynamic_state(
+                self.bodies.get_mut(body).expect("inserted body"),
+                child_snapshot,
+            );
+        }
         let handles = ActorPhysicsHandles { body, collider };
         let actor_ref = DestructibleActorRef {
             family: family_id,
             actor: actor_id,
         };
-        let actor_metadata = actor_contact_metadata(actor, entry.asset(), self.lod_settings);
+        let actor_metadata =
+            actor_contact_metadata(actor, entry.family(), entry.asset(), self.lod_settings);
         {
             let registry = self.hooks.registry();
             let mut registry = registry
                 .write()
                 .expect("contact material registry poisoned");
-            registry
-                .collider_actors
-                .insert(collider_key(collider), actor_ref);
-            registry
-                .collider_voxels
-                .insert(collider_key(collider), collider_build.voxels);
+            let ckey = collider_key(collider);
+            registry.collider_actors.insert(ckey, actor_ref);
+            registry.collider_voxels.insert(ckey, collider_build.voxels);
+            for (subshape, f_yield) in yield_forces {
+                registry
+                    .collider_subshape_yield_force
+                    .insert((ckey, subshape), f_yield);
+            }
             registry.actor_metadata.insert(actor_ref, actor_metadata);
         }
         self.body_actors.insert(rigid_body_key(body), actor_ref);
@@ -2946,6 +3367,7 @@ impl FxRapierWorld2D {
         family_id: FxFamilyId,
         actor_id: FxActorId,
         snapshot: Option<BodySnapshot>,
+        adjust_split_tangential_velocity: bool,
     ) -> Result<Option<ActorColliderBuildKind>, FxRapierError> {
         let old_state = self
             .families
@@ -2961,12 +3383,12 @@ impl FxRapierWorld2D {
             let mut registry = registry
                 .write()
                 .expect("contact material registry poisoned");
+            let old_key = collider_key(old_handles.collider);
+            registry.collider_actors.remove(&old_key);
+            registry.collider_voxels.remove(&old_key);
             registry
-                .collider_actors
-                .remove(&collider_key(old_handles.collider));
-            registry
-                .collider_voxels
-                .remove(&collider_key(old_handles.collider));
+                .collider_subshape_yield_force
+                .retain(|(ck, _), _| *ck != old_key);
             registry.actor_metadata.remove(&DestructibleActorRef {
                 family: family_id,
                 actor: actor_id,
@@ -3006,6 +3428,7 @@ impl FxRapierWorld2D {
             .unwrap_or(old_state.body_local_origin_in_asset);
         let Some(collider_build) = actor_collider_build(
             actor,
+            entry.family(),
             entry.asset(),
             local_origin,
             properties,
@@ -3014,16 +3437,32 @@ impl FxRapierWorld2D {
             return Ok(None);
         };
         let kind = collider_build.kind;
-        if let Some(snapshot) = snapshot {
-            if let Some(body) = self.bodies.get_mut(old_handles.body) {
-                apply_body_snapshot(body, snapshot);
-            }
-        }
+        let yield_forces = collect_subshape_yield_forces(entry.family(), &collider_build.voxels);
         let collider = self.colliders.insert_with_parent(
             collider_build.builder.build(),
             old_handles.body,
             &mut self.bodies,
         );
+        // `colliders.remove` defers subtracting the removed collider's mass properties until
+        // the next physics step, whereas `insert_with_parent` eagerly adds the new collider's
+        // mass properties. Recompute immediately so kept-actor mass and COM stay exact before
+        // computing split tangential velocity.
+        if let Some(body) = self.bodies.get_mut(old_handles.body) {
+            body.recompute_mass_properties_from_colliders(&self.colliders);
+        }
+        if let Some(snapshot) = snapshot {
+            let mut kept_snapshot = snapshot;
+            if adjust_split_tangential_velocity {
+                if let Some(body) = self.bodies.get(old_handles.body) {
+                    let r = body.center_of_mass() - snapshot.world_center_of_mass;
+                    kept_snapshot.linvel = snapshot.linvel
+                        + Vector::new(-snapshot.angvel * r.y, snapshot.angvel * r.x);
+                }
+            }
+            if let Some(body) = self.bodies.get_mut(old_handles.body) {
+                apply_body_snapshot(body, kept_snapshot);
+            }
+        }
         let handles = ActorPhysicsHandles {
             body: old_handles.body,
             collider,
@@ -3032,18 +3471,21 @@ impl FxRapierWorld2D {
             family: family_id,
             actor: actor_id,
         };
-        let actor_metadata = actor_contact_metadata(actor, entry.asset(), self.lod_settings);
+        let actor_metadata =
+            actor_contact_metadata(actor, entry.family(), entry.asset(), self.lod_settings);
         {
             let registry = self.hooks.registry();
             let mut registry = registry
                 .write()
                 .expect("contact material registry poisoned");
-            registry
-                .collider_actors
-                .insert(collider_key(collider), actor_ref);
-            registry
-                .collider_voxels
-                .insert(collider_key(collider), collider_build.voxels);
+            let ckey = collider_key(collider);
+            registry.collider_actors.insert(ckey, actor_ref);
+            registry.collider_voxels.insert(ckey, collider_build.voxels);
+            for (subshape, f_yield) in yield_forces {
+                registry
+                    .collider_subshape_yield_force
+                    .insert((ckey, subshape), f_yield);
+            }
             registry.actor_metadata.insert(actor_ref, actor_metadata);
         }
         self.families
@@ -3074,12 +3516,12 @@ impl FxRapierWorld2D {
             let mut registry = registry
                 .write()
                 .expect("contact material registry poisoned");
+            let old_key = collider_key(handles.collider);
+            registry.collider_actors.remove(&old_key);
+            registry.collider_voxels.remove(&old_key);
             registry
-                .collider_actors
-                .remove(&collider_key(handles.collider));
-            registry
-                .collider_voxels
-                .remove(&collider_key(handles.collider));
+                .collider_subshape_yield_force
+                .retain(|(ck, _), _| *ck != old_key);
             registry.actor_metadata.remove(&DestructibleActorRef {
                 family: family_id,
                 actor: actor_id,
@@ -3767,4 +4209,48 @@ fn combine_static_anchor_body_policy(
         }
         _ => StaticAnchorBodyPolicy::Preserve,
     }
+}
+
+fn collect_subshape_yield_forces(
+    family: &FxFamily,
+    voxels: &[VoxelContact],
+) -> Vec<(u32, f32)> {
+    let mut node_cache = BTreeMap::<SupportNodeId, Option<f32>>::new();
+    let mut out = Vec::new();
+    for v in voxels {
+        let f_opt = *node_cache
+            .entry(v.node)
+            .or_insert_with(|| subshape_yield_force(family, v.node));
+        if let Some(f) = f_opt {
+            out.push((v.subshape, f));
+        }
+    }
+    out
+}
+
+fn subshape_yield_force(family: &FxFamily, node_id: SupportNodeId) -> Option<f32> {
+    let asset = family.asset();
+    let mut sum = 0.0f32;
+    for &bond_id in asset.incident_bonds(node_id) {
+        let Some(bond) = asset.bond(bond_id) else {
+            continue;
+        };
+        let Some(state) = family.bond_state(bond_id) else {
+            continue;
+        };
+        if state.is_broken() || bond.base_health <= 0.0 {
+            continue;
+        }
+        let h_ratio = (state.health / bond.base_health).clamp(0.0, 1.0);
+        let limit = bond.tension_limit.min(bond.shear_limit);
+        sum += limit * state.effective_length * h_ratio;
+    }
+    for (_, bond) in family.external_bonds() {
+        if bond.node == node_id && !bond.runtime.is_broken() && bond.base_health > 0.0 {
+            let h_ratio = (bond.runtime.health / bond.base_health).clamp(0.0, 1.0);
+            let limit = bond.tension_limit.min(bond.shear_limit);
+            sum += limit * bond.runtime.effective_length * h_ratio;
+        }
+    }
+    (sum > 0.0).then_some(sum * 1.15)
 }

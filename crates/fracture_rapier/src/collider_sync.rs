@@ -1,4 +1,6 @@
-use fracture_core::{FxActor, FxActorId, FxFamilyId, GridCoord, SupportNodeId, Vec2};
+use std::collections::BTreeMap;
+
+use fracture_core::{FxActor, FxActorId, FxFamily, FxFamilyId, GridCoord, SupportNodeId, Vec2};
 use fracture_voxel::AuthoredVoxelAsset;
 use rapier2d::prelude::*;
 
@@ -107,6 +109,7 @@ pub(crate) struct ActorColliderBuild {
 
 pub(crate) fn actor_collider_build(
     actor: &FxActor,
+    family: &FxFamily,
     asset: &AuthoredVoxelAsset,
     local_origin: Vec2,
     material: ContactMaterialProperties,
@@ -119,6 +122,9 @@ pub(crate) fn actor_collider_build(
             continue;
         };
         for coord in &node.voxels {
+            if !family.is_voxel_alive(*coord) {
+                continue;
+            }
             let metadata = asset.voxel_metadata(*coord).ok()?;
             occupied.push(VoxelContact {
                 coord: *coord,
@@ -132,6 +138,9 @@ pub(crate) fn actor_collider_build(
     if occupied.is_empty() {
         return None;
     }
+
+    let total_area = (occupied.len() as f32) * voxel_size * voxel_size;
+    let density = (actor.mass.max(0.001) / total_area.max(1e-6)).max(1e-6);
 
     if is_small_debris_primitive(actor, occupied.len(), lod) {
         let first = occupied
@@ -148,11 +157,13 @@ pub(crate) fn actor_collider_build(
             ((max_x - min_x + 1) as f32 * voxel_size) * 0.5,
             ((max_y - min_y + 1) as f32 * voxel_size) * 0.5,
         );
+        let rect_area = (4.0 * half_extents.x * half_extents.y).max(1e-6);
+        let prim_density = (actor.mass.max(0.001) / rect_area).max(1e-6);
         let offset = Vector::new(center.x - local_origin.x, center.y - local_origin.y);
         return Some(ActorColliderBuild {
             builder: ColliderBuilder::cuboid(half_extents.x, half_extents.y)
                 .translation(offset)
-                .density(1.0)
+                .density(prim_density)
                 .friction(material.friction)
                 .restitution(material.restitution)
                 .active_hooks(
@@ -163,22 +174,89 @@ pub(crate) fn actor_collider_build(
         });
     }
 
+    // Group live voxels by (SupportNodeId, contact_material) and greedily merge maximal
+    // axis-aligned rectangles so uniform blocks collapse from N voxels into minimal cuboids
+    // while keeping O(1) subshape -> node/material lookup via `voxels[subshape]`.
+    let mut grouped = BTreeMap::<(SupportNodeId, u16), Vec<GridCoord>>::new();
+    for voxel in occupied {
+        grouped
+            .entry((voxel.node, voxel.contact_material))
+            .or_default()
+            .push(voxel.coord);
+    }
+
     let mut shapes = Vec::new();
     let mut voxels = Vec::new();
-    for (subshape, mut voxel) in occupied.into_iter().enumerate() {
-        let center = voxel.coord.center(voxel_size);
-        let offset = Vector::new(center.x - local_origin.x, center.y - local_origin.y);
-        shapes.push((
-            Pose::from_translation(offset),
-            SharedShape::cuboid(voxel_size * 0.5, voxel_size * 0.5),
-        ));
-        voxel.subshape = subshape as u32;
-        voxels.push(voxel);
+    for ((node, contact_material), mut coords) in grouped {
+        coords.sort_by_key(|c| (c.y, c.x));
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for c in &coords {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+        }
+        let gw = (max_x - min_x + 1) as usize;
+        let gh = (max_y - min_y + 1) as usize;
+        let mut grid = vec![false; gw * gh];
+        for c in &coords {
+            let lx = (c.x - min_x) as usize;
+            let ly = (c.y - min_y) as usize;
+            grid[ly * gw + lx] = true;
+        }
+
+        for sy in 0..gh {
+            for sx in 0..gw {
+                if !grid[sy * gw + sx] {
+                    continue;
+                }
+                let mut rw = 1usize;
+                while sx + rw < gw && grid[sy * gw + sx + rw] {
+                    rw += 1;
+                }
+                let mut rh = 1usize;
+                'grow_h: while sy + rh < gh {
+                    for dx in 0..rw {
+                        if !grid[(sy + rh) * gw + sx + dx] {
+                            break 'grow_h;
+                        }
+                    }
+                    rh += 1;
+                }
+                for dy in 0..rh {
+                    for dx in 0..rw {
+                        grid[(sy + dy) * gw + sx + dx] = false;
+                    }
+                }
+
+                let wx0 = min_x + sx as u32;
+                let wy0 = min_y + sy as u32;
+                let center = Vec2::new(
+                    (wx0 as f32 + rw as f32 * 0.5) * voxel_size,
+                    (wy0 as f32 + rh as f32 * 0.5) * voxel_size,
+                );
+                let offset = Vector::new(center.x - local_origin.x, center.y - local_origin.y);
+                let subshape = shapes.len() as u32;
+                shapes.push((
+                    Pose::from_translation(offset),
+                    SharedShape::cuboid(rw as f32 * voxel_size * 0.5, rh as f32 * voxel_size * 0.5),
+                ));
+                voxels.push(VoxelContact {
+                    coord: GridCoord::new(wx0, wy0),
+                    node,
+                    contact_material,
+                    subshape,
+                });
+            }
+        }
     }
 
     Some(ActorColliderBuild {
         builder: ColliderBuilder::compound(shapes)
-            .density(1.0)
+            .density(density)
             .friction(material.friction)
             .restitution(material.restitution)
             .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS | ActiveHooks::FILTER_CONTACT_PAIRS),
@@ -213,9 +291,8 @@ fn occupied_bounds(voxels: &[VoxelContact]) -> (u32, u32, u32, u32) {
 }
 
 pub(crate) fn actor_body_builder_at(actor: &FxActor, translation: Vector) -> RigidBodyBuilder {
-    RigidBodyBuilder::dynamic()
-        .translation(translation)
-        .additional_mass(actor.mass.max(0.001))
+    let _ = actor;
+    RigidBodyBuilder::dynamic().translation(translation)
 }
 
 pub(crate) fn actor_default_contact_material(

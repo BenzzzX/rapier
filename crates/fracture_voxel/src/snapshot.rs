@@ -758,6 +758,7 @@ mod tests {
                 (2, VoxelClusterPolicy::isotropic(1, 1)),
             ]),
             hierarchy_policy: VoxelHierarchyPolicy::ParentChunksByMaterial,
+            ..Default::default()
         };
         let asset = author_voxel_asset_with_options(input, options).unwrap();
 

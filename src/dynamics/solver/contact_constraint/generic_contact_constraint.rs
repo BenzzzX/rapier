@@ -228,6 +228,8 @@ impl GenericContactConstraintBuilder {
                 restitution_seed =
                     (is_bouncy * manifold.data.restitution) * (vel1 - vel2).dot(force_dir1);
 
+                let max_impulse = pt_data.max_normal_impulse.unwrap_or(Real::MAX);
+                let warmstart_impulse = pt_data.warmstart_impulse.min(max_impulse);
                 out_constraint.normal_part[k] = ContactConstraintNormalPart {
                     torque_dir1,
                     torque_dir2,
@@ -236,11 +238,12 @@ impl GenericContactConstraintBuilder {
                     rhs: Default::default(),
                     rhs_wo_bias: Default::default(),
                     cfm_factor: Default::default(),
+                    max_impulse,
                     // Minus the warm-start impulse, so the first substep's `update` cancels it
                     // when it folds `impulse` in: that value belongs to the previous step (see
                     // the coulomb-friction `generate`).
-                    impulse_accumulator: -pt_data.warmstart_impulse,
-                    impulse: pt_data.warmstart_impulse,
+                    impulse_accumulator: -warmstart_impulse,
+                    impulse: warmstart_impulse,
                     r,
                     #[cfg(feature = "block-solver")]
                     r_mat_elts: [0.0; 2],
@@ -466,20 +469,26 @@ impl GenericContactConstraintBuilder {
 
             // Normal part.
             {
+                // Bank the previous substep's impulse before checking yield & scaling warm-start.
+                normal_part.impulse_accumulator += normal_part.impulse;
+                let yielded = normal_part.impulse_accumulator >= normal_part.max_impulse * 0.999;
+
                 // NOTE: `info.restitution_seed` is deliberately NOT part of
                 // the substep rhs (see the coulomb kernel); it is applied once, after all
                 // substeps, by `Self::apply_restitution`.
                 let rhs_wo_bias = dist.max(0.0) * inv_dt;
                 // No slop deadzone on the bias (see the coulomb kernel).
-                let rhs_bias = (erp_inv_dt * dist).clamp(-params.max_corrective_velocity(), 0.0);
+                let rhs_bias = if yielded {
+                    0.0
+                } else {
+                    (erp_inv_dt * dist).clamp(-params.max_corrective_velocity(), 0.0)
+                };
                 let new_rhs = rhs_wo_bias + rhs_bias;
 
                 normal_part.rhs_wo_bias = rhs_wo_bias;
                 normal_part.rhs = new_rhs;
-                // Bank the previous substep's impulse before the warm-start scaling (see the
-                // coulomb-friction `update`).
-                normal_part.impulse_accumulator += normal_part.impulse;
-                normal_part.impulse *= params.warmstart_coefficient;
+                let rem = (normal_part.max_impulse - normal_part.impulse_accumulator).max(0.0);
+                normal_part.impulse = (normal_part.impulse * params.warmstart_coefficient).min(rem);
             }
 
             // Tangent part.
