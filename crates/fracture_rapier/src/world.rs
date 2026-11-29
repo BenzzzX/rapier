@@ -837,6 +837,46 @@ impl FxRapierWorld2D {
         }
     }
 
+    pub fn apply_direct_damage_field_promoting_children(
+        &mut self,
+        field: FractureField2D,
+    ) -> Result<Vec<FxFamilyDelta>, FxRapierError> {
+        if !field.radius.is_finite()
+            || field.radius < 0.0
+            || !matches!(field.mode, FractureFieldMode::DirectDamage)
+        {
+            return Ok(Vec::new());
+        }
+        let family_ids = match field.family {
+            Some(family_id) => vec![family_id],
+            None => self.family_ids(),
+        };
+        let mut damage_command_id = 0u32;
+        let mut all_deltas = Vec::new();
+        for family_id in family_ids {
+            let mut commands = Vec::new();
+            {
+                let Some(entry) = self.families.get(&family_id) else {
+                    continue;
+                };
+                self.collect_direct_damage_commands_for_family(
+                    &field,
+                    family_id,
+                    entry,
+                    &mut damage_command_id,
+                    None,
+                    &mut commands,
+                );
+            }
+            if !commands.is_empty() {
+                let (_step, deltas) =
+                    self.apply_fracture_commands_promoting_children(family_id, &commands)?;
+                all_deltas.extend(deltas);
+            }
+        }
+        Ok(all_deltas)
+    }
+
     pub fn clear_fracture_fields(&mut self) {
         self.fracture_fields.clear();
         self.pending_field_fracture_commands.clear();
@@ -1649,6 +1689,113 @@ impl FxRapierWorld2D {
             && (self.gravity.x != 0.0 || self.gravity.y != 0.0)
     }
 
+    fn collect_direct_damage_commands_for_family(
+        &self,
+        field: &FractureField2D,
+        family_id: FxFamilyId,
+        entry: &DestructibleFamily,
+        damage_command_id: &mut u32,
+        mut report: Option<&mut FxStepReport>,
+        out_commands: &mut Vec<FractureCommand>,
+    ) {
+        let context = self.stress_context_for_family(family_id, entry);
+        let mut node_world_pos = BTreeMap::new();
+        for node_context in &context.nodes {
+            node_world_pos.insert(node_context.node, node_context.position);
+            let Some(actor) = entry.family().node_owner(node_context.node) else {
+                continue;
+            };
+            let delta = node_context.position - field.center;
+            let distance = delta.length();
+            if distance > field.radius {
+                continue;
+            }
+            if let Some(ref mut rep) = report {
+                let weight = field_weight(distance, field.radius);
+                rep.fracture_field_effects.push(FractureFieldEffect {
+                    family: family_id,
+                    actor,
+                    node: node_context.node,
+                    mode: field.mode,
+                    weight,
+                });
+            }
+        }
+        let family = entry.family();
+        for bond in family.asset().internal_bonds() {
+            let Some(state) = family.bond_state(bond.id) else {
+                continue;
+            };
+            if state.is_broken() {
+                continue;
+            }
+            let Some(actor) = family.node_owner(bond.node_a) else {
+                continue;
+            };
+            let (Some(&pa), Some(&pb)) = (
+                node_world_pos.get(&bond.node_a),
+                node_world_pos.get(&bond.node_b),
+            ) else {
+                continue;
+            };
+            let centroid = (pa + pb) * 0.5;
+            let dist = (centroid - field.center)
+                .length()
+                .min((pa - field.center).length())
+                .min((pb - field.center).length());
+            if dist > field.radius {
+                continue;
+            }
+            let w = field_weight(dist, field.radius);
+            out_commands.push(FractureCommand {
+                order_key: DeterministicOrderKey::new(
+                    self.tick,
+                    2,
+                    family_id,
+                    actor,
+                    CommandId(*damage_command_id),
+                ),
+                actor,
+                target: FractureTarget::Bond(bond.id),
+                health_loss: (field.health_loss * w).max(0.0),
+                effective_length_loss: (field.effective_length_loss * w).max(0.0),
+                source: field.source,
+            });
+            *damage_command_id += 1;
+        }
+        for (_, bond) in family.external_bonds() {
+            if bond.runtime.is_broken() {
+                continue;
+            }
+            let Some(actor) = family.node_owner(bond.node) else {
+                continue;
+            };
+            let Some(&p) = node_world_pos.get(&bond.node) else {
+                continue;
+            };
+            let dist = (p - field.center).length();
+            if dist > field.radius {
+                continue;
+            }
+            let w = field_weight(dist, field.radius);
+            out_commands.push(FractureCommand {
+                order_key: DeterministicOrderKey::new(
+                    self.tick,
+                    2,
+                    family_id,
+                    actor,
+                    CommandId(*damage_command_id),
+                ),
+                actor,
+                target: FractureTarget::ExternalBond(bond.id),
+                health_loss: (field.health_loss * w).max(0.0),
+                effective_length_loss: (field.effective_length_loss * w).max(0.0),
+                source: field.source,
+            });
+            *damage_command_id += 1;
+        }
+    }
+
     fn consume_fracture_fields(&mut self, report: &mut FxStepReport) -> Result<(), FxRapierError> {
         let fields = std::mem::take(&mut self.fracture_fields);
         if fields.is_empty() {
@@ -1667,27 +1814,34 @@ impl FxRapierWorld2D {
                 let Some(entry) = self.families.get(&family_id) else {
                     return Err(FxRapierError::UnknownFamily(family_id));
                 };
-                let context = self.stress_context_for_family(family_id, entry);
-                let mut node_world_pos = BTreeMap::new();
-                for node_context in &context.nodes {
-                    node_world_pos.insert(node_context.node, node_context.position);
-                    let Some(actor) = entry.family().node_owner(node_context.node) else {
-                        continue;
-                    };
-                    let delta = node_context.position - field.center;
-                    let distance = delta.length();
-                    if distance > field.radius {
-                        continue;
-                    }
-                    let weight = field_weight(distance, field.radius);
-                    report.fracture_field_effects.push(FractureFieldEffect {
-                        family: family_id,
-                        actor,
-                        node: node_context.node,
-                        mode: field.mode,
-                        weight,
-                    });
-                    if matches!(field.mode, FractureFieldMode::Stress) {
+                if matches!(field.mode, FractureFieldMode::DirectDamage) {
+                    self.collect_direct_damage_commands_for_family(
+                        &field,
+                        family_id,
+                        entry,
+                        &mut damage_command_id,
+                        Some(report),
+                        &mut pending_field_fracture_commands,
+                    );
+                } else {
+                    let context = self.stress_context_for_family(family_id, entry);
+                    for node_context in &context.nodes {
+                        let Some(actor) = entry.family().node_owner(node_context.node) else {
+                            continue;
+                        };
+                        let delta = node_context.position - field.center;
+                        let distance = delta.length();
+                        if distance > field.radius {
+                            continue;
+                        }
+                        let weight = field_weight(distance, field.radius);
+                        report.fracture_field_effects.push(FractureFieldEffect {
+                            family: family_id,
+                            actor,
+                            node: node_context.node,
+                            mode: field.mode,
+                            weight,
+                        });
                         report.stress_inputs.push(StressInput {
                             order_key: DeterministicOrderKey::new(
                                 self.tick,
@@ -1702,81 +1856,6 @@ impl FxRapierWorld2D {
                             source: field.source,
                         });
                         stress_command_id += 1;
-                    }
-                }
-                if matches!(field.mode, FractureFieldMode::DirectDamage) {
-                    let family = entry.family();
-                    for bond in family.asset().internal_bonds() {
-                        let Some(state) = family.bond_state(bond.id) else {
-                            continue;
-                        };
-                        if state.is_broken() {
-                            continue;
-                        }
-                        let Some(actor) = family.node_owner(bond.node_a) else {
-                            continue;
-                        };
-                        let (Some(&pa), Some(&pb)) = (
-                            node_world_pos.get(&bond.node_a),
-                            node_world_pos.get(&bond.node_b),
-                        ) else {
-                            continue;
-                        };
-                        let centroid = (pa + pb) * 0.5;
-                        let dist = (centroid - field.center)
-                            .length()
-                            .min((pa - field.center).length())
-                            .min((pb - field.center).length());
-                        if dist > field.radius {
-                            continue;
-                        }
-                        let w = field_weight(dist, field.radius);
-                        pending_field_fracture_commands.push(FractureCommand {
-                            order_key: DeterministicOrderKey::new(
-                                self.tick,
-                                2,
-                                family_id,
-                                actor,
-                                CommandId(damage_command_id),
-                            ),
-                            actor,
-                            target: FractureTarget::Bond(bond.id),
-                            health_loss: (field.health_loss * w).max(0.0),
-                            effective_length_loss: (field.effective_length_loss * w).max(0.0),
-                            source: field.source,
-                        });
-                        damage_command_id += 1;
-                    }
-                    for (_, bond) in family.external_bonds() {
-                        if bond.runtime.is_broken() {
-                            continue;
-                        }
-                        let Some(actor) = family.node_owner(bond.node) else {
-                            continue;
-                        };
-                        let Some(&p) = node_world_pos.get(&bond.node) else {
-                            continue;
-                        };
-                        let dist = (p - field.center).length();
-                        if dist > field.radius {
-                            continue;
-                        }
-                        let w = field_weight(dist, field.radius);
-                        pending_field_fracture_commands.push(FractureCommand {
-                            order_key: DeterministicOrderKey::new(
-                                self.tick,
-                                2,
-                                family_id,
-                                actor,
-                                CommandId(damage_command_id),
-                            ),
-                            actor,
-                            target: FractureTarget::ExternalBond(bond.id),
-                            health_loss: (field.health_loss * w).max(0.0),
-                            effective_length_loss: (field.effective_length_loss * w).max(0.0),
-                            source: field.source,
-                        });
-                        damage_command_id += 1;
                     }
                 }
             }
