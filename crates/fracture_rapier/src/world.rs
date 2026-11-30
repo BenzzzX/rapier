@@ -717,6 +717,10 @@ impl FxRapierWorld2D {
         self.hooks.drain_observations()
     }
 
+    pub fn set_observation_recording_enabled(&self, enabled: bool) {
+        self.hooks.set_observation_recording_enabled(enabled);
+    }
+
     #[cfg(test)]
     pub(crate) fn contact_registry_snapshot(&self) -> crate::hooks::ContactMaterialRegistry {
         self.hooks
@@ -1378,11 +1382,10 @@ impl FxRapierWorld2D {
             .iter()
             .map(|(id, entry)| (*id, entry.family()))
             .collect::<Vec<_>>();
-        let registry = self.hooks.registry();
-        let registry = registry
+        let registry_lock = self.hooks.registry();
+        let registry = registry_lock
             .read()
-            .expect("contact material registry poisoned")
-            .clone();
+            .expect("contact material registry poisoned");
         let pre_solver_contact_cache = self.hooks.pre_solver_contact_cache_snapshot();
         let quick_impact_settings = registry.quick_impact_settings;
         let quick_impacts = collect_quick_impact_inputs(
@@ -1400,6 +1403,8 @@ impl FxRapierWorld2D {
             &registry,
             &pre_solver_contact_cache,
         );
+        drop(registry);
+        drop(registry_lock);
         let joint_feedback = collect_joint_feedback_stress(
             self.tick,
             self.integration_parameters.dt,
@@ -1476,6 +1481,8 @@ impl FxRapierWorld2D {
 
         let mut stress_results = {
             let mut stress_jobs = Vec::new();
+            let mut skipped_results = Vec::new();
+            let gravity_vec = Vec2::new(self.gravity.x, self.gravity.y);
             for family_id in &family_ids {
                 let stress_inputs = input_buckets
                     .inputs_by_family
@@ -1486,6 +1493,38 @@ impl FxRapierWorld2D {
                 };
                 if !self.should_solve_family_stress(*family_id, entry.family(), &stress_inputs) {
                     continue;
+                }
+                if stress_inputs.is_empty() {
+                    if let Some(baseline) = self.prestress_baselines.get(family_id) {
+                        let has_external = entry
+                            .family()
+                            .external_bonds()
+                            .any(|(_, b)| !b.runtime.is_broken());
+                        let all_fixed = entry.physics.values().all(|p| {
+                            self.bodies.get(p.handles.body).is_some_and(|b| b.is_fixed())
+                        });
+                        let none_fixed = entry.physics.values().all(|p| {
+                            self.bodies.get(p.handles.body).is_some_and(|b| !b.is_fixed())
+                        });
+                        let steady_state_zero =
+                            (!has_external && none_fixed) || (has_external && all_fixed);
+                        if steady_state_zero && baseline.gravity == gravity_vec {
+                            let mut profile = StressProfile::default();
+                            profile.actor_count_visited = entry.family().actor_count();
+                            profile.frame_cap = global_cap;
+                            profile.fracture_energy_budget =
+                                self.stress_solver.settings.fracture_energy_budget;
+                            profile.section_aggregation_max_bonds =
+                                self.stress_solver.settings.section_aggregation_max_bonds;
+                            skipped_results.push(FamilyStressSolveResult {
+                                family_id: *family_id,
+                                profile,
+                                commands: Vec::new(),
+                                command_groups: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 let mut stress_context = self.stress_context_for_family(*family_id, entry);
                 let baseline = match self.prestress_baselines.get(family_id) {
@@ -1508,15 +1547,16 @@ impl FxRapierWorld2D {
             }
 
             #[cfg(feature = "parallel")]
-            let stress_results = stress_jobs
+            let mut stress_results = stress_jobs
                 .into_par_iter()
                 .map(|job| job.solve(&uncapped_solver, global_cap))
                 .collect::<Vec<_>>();
             #[cfg(not(feature = "parallel"))]
-            let stress_results = stress_jobs
+            let mut stress_results = stress_jobs
                 .into_iter()
                 .map(|job| job.solve(&uncapped_solver, global_cap))
                 .collect::<Vec<_>>();
+            stress_results.extend(skipped_results);
             stress_results
         };
         stress_results.sort_by_key(|result| result.family_id);
@@ -1722,6 +1762,14 @@ impl FxRapierWorld2D {
             }
         }
         let family = entry.family();
+        let min_internal_tension = family
+            .asset()
+            .internal_bonds()
+            .iter()
+            .filter(|b| family.bond_state(b.id).is_some_and(|s| !s.is_broken()))
+            .map(|b| b.tension_limit)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(f32::INFINITY, f32::min);
         for bond in family.asset().internal_bonds() {
             let Some(state) = family.bond_state(bond.id) else {
                 continue;
@@ -1747,6 +1795,11 @@ impl FxRapierWorld2D {
                 continue;
             }
             let w = field_weight(dist, field.radius);
+            let tier_scale = if min_internal_tension.is_finite() && bond.tension_limit > 0.0 {
+                (min_internal_tension / bond.tension_limit).clamp(0.22, 1.0)
+            } else {
+                1.0
+            };
             out_commands.push(FractureCommand {
                 order_key: DeterministicOrderKey::new(
                     self.tick,
@@ -1757,8 +1810,8 @@ impl FxRapierWorld2D {
                 ),
                 actor,
                 target: FractureTarget::Bond(bond.id),
-                health_loss: (field.health_loss * w).max(0.0),
-                effective_length_loss: (field.effective_length_loss * w).max(0.0),
+                health_loss: (field.health_loss * w * tier_scale).max(0.0),
+                effective_length_loss: (field.effective_length_loss * w * tier_scale).max(0.0),
                 source: field.source,
             });
             *damage_command_id += 1;
@@ -4068,6 +4121,9 @@ fn validate_stress_snapshot(snapshot: StressSettingsSnapshot) -> Result<(), FxRa
     if !snapshot.compression_limit_scale.is_finite() || snapshot.compression_limit_scale < 0.0 {
         return Err(FxRapierSnapshotError::InvalidValue("stress.compression_limit_scale").into());
     }
+    if !snapshot.impact_inertial_stiffness.is_finite() || snapshot.impact_inertial_stiffness < 0.0 {
+        return Err(FxRapierSnapshotError::InvalidValue("stress.impact_inertial_stiffness").into());
+    }
     Ok(())
 }
 
@@ -4089,6 +4145,9 @@ fn validate_quick_impact_settings_snapshot(
         .any(|value| !value.is_finite() || value < 0.0)
     {
         return Err(FxRapierSnapshotError::InvalidValue("quick impact settings").into());
+    }
+    if !settings.contact_force_scale.is_finite() || settings.contact_force_scale <= 0.0 {
+        return Err(FxRapierSnapshotError::InvalidValue("quick_impact.contact_force_scale").into());
     }
     if settings.static_suppress_impulse_threshold < settings.static_soften_impulse_threshold
         || settings.dynamic_suppress_impulse_threshold < settings.dynamic_soften_impulse_threshold

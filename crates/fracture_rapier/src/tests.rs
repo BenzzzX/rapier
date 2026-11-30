@@ -3388,6 +3388,7 @@ fn snapshot_restore_stress_settings() {
         max_iterations: 6,
         convergence_epsilon: 0.125,
         enable_gravity: false,
+        impact_inertial_stiffness: 0.25,
     });
     world
         .add_destructible(FxFamilyId(1), two_node_asset(7))

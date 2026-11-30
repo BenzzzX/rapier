@@ -3193,6 +3193,7 @@ pub struct StressSettings {
     pub max_iterations: u16,
     pub convergence_epsilon: f32,
     pub enable_gravity: bool,
+    pub impact_inertial_stiffness: f32,
 }
 
 impl Default for StressSettings {
@@ -3211,6 +3212,7 @@ impl Default for StressSettings {
             max_iterations: 8,
             convergence_epsilon: 0.000_1,
             enable_gravity: true,
+            impact_inertial_stiffness: 0.0,
         }
     }
 }

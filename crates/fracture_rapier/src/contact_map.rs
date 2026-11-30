@@ -70,6 +70,7 @@ pub struct PreSolverContactMapping {
     pub used_fallback: bool,
     pub solver_contact_count: usize,
     pub solver_contact_ids: Vec<u32>,
+    pub yield_cap_per_contact: Option<f32>,
 }
 
 pub fn collider_key(handle: ColliderHandle) -> (u32, u32) {

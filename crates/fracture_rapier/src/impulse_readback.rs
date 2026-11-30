@@ -139,6 +139,11 @@ pub(crate) fn collect_contact_impulse_inputs(
                         ContactPairSide::Collider2 => 1.0,
                     };
                     let tangent = Vector::new(-normal.y, normal.x);
+                    let contact_force_scale = registry
+                        .quick_impact_settings
+                        .contact_force_scale
+                        .max(1e-6);
+                    let yield_boost = registry.quick_impact_settings.stress_force_scale.max(1.0);
                     for (contact_index, contact) in manifold.points.iter().enumerate() {
                         if !solver_contact_ids.contains(&(contact_index as u32)) {
                             continue;
@@ -148,9 +153,17 @@ pub(crate) fn collect_contact_impulse_inputs(
                         if normal_impulse <= 0.0 && tangent_impulse == 0.0 {
                             continue;
                         }
+                        let yield_saturated = cached
+                            .yield_cap_per_contact
+                            .is_some_and(|cap| normal_impulse >= cap * 0.95);
+                        let eff_scale = if yield_saturated {
+                            contact_force_scale * yield_boost
+                        } else {
+                            contact_force_scale
+                        };
                         let force = (normal * (normal_impulse * normal_sign)
                             + tangent * (tangent_impulse * normal_sign))
-                            / dt.max(f32::EPSILON);
+                            * (eff_scale / dt.max(f32::EPSILON));
                         let stress = StressInput {
                             order_key: DeterministicOrderKey::new(
                                 tick,

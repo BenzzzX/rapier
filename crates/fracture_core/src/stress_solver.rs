@@ -226,15 +226,28 @@ impl StressWorkspace {
             ..StressProfile::default()
         };
 
+        let has_contact_impulse = sorted_inputs
+            .iter()
+            .any(|input| input.source == DamageSource::ContactImpulse);
+        let incremental_dynamic_impact = has_contact_impulse
+            && settings.impact_inertial_stiffness.is_finite()
+            && settings.impact_inertial_stiffness > 0.0
+            && context.load_baseline.is_some();
+
         let mut solved = solve_family_system(settings, family, context, &sorted_inputs, &mut profile);
 
-        if let Some(baseline) = &context.load_baseline {
-            apply_baseline_to_edges(&mut solved.edges, solved.topology_signature, baseline);
+        if !incremental_dynamic_impact {
+            if let Some(baseline) = &context.load_baseline {
+                apply_baseline_to_edges(&mut solved.edges, solved.topology_signature, baseline);
+            }
         }
 
         let candidate_selection_enabled = stress_candidate_selection_enabled(settings);
         let mut candidates_by_actor = BTreeMap::<FxActorId, Vec<StressFractureCandidate>>::new();
         let mut commands_by_actor = BTreeMap::<FxActorId, Vec<FractureCommand>>::new();
+        let progressive_impact = settings.damage_per_overload < 1.0
+            && settings.impact_inertial_stiffness.is_finite()
+            && settings.impact_inertial_stiffness > 0.0;
 
         for edge in &solved.edges {
             let Some((actor, order_key)) = command_actor_and_order(
@@ -268,13 +281,47 @@ impl StressWorkspace {
                 continue;
             };
 
+            let raw_loss = settings.damage_per_overload.max(0.0);
+            let health_loss = if progressive_impact && edge.base_health > 0.0 {
+                let mult = if decision.overload_ratio >= 1.6 {
+                    decision.overload_ratio.min(3.0)
+                } else {
+                    decision.overload_ratio.clamp(0.75, 1.4)
+                };
+                (raw_loss * mult).min(edge.base_health)
+            } else {
+                raw_loss
+            };
+            let damage_frac = if edge.base_health > 0.0 {
+                (health_loss / edge.base_health).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let effective_length_loss = match decision.mode {
-                StressFailureMode2D::Tension => edge.effective_length,
-                StressFailureMode2D::Shear => 0.0,
+                StressFailureMode2D::Tension => {
+                    if health_loss >= edge.health || !progressive_impact {
+                        edge.effective_length
+                    } else {
+                        edge.effective_length * damage_frac * 0.65
+                    }
+                }
+                StressFailureMode2D::Shear => {
+                    if progressive_impact && health_loss < edge.health {
+                        edge.effective_length * damage_frac * 0.35
+                    } else {
+                        0.0
+                    }
+                }
                 StressFailureMode2D::Compression => match settings.compression_damage_mode {
                     CompressionDamageMode2D::Ignore => continue,
                     CompressionDamageMode2D::DamageOnly => 0.0,
-                    CompressionDamageMode2D::Break => edge.effective_length,
+                    CompressionDamageMode2D::Break => {
+                        if health_loss >= edge.health || !progressive_impact {
+                            edge.effective_length
+                        } else {
+                            edge.effective_length * damage_frac * 0.65
+                        }
+                    }
                 },
             };
 
@@ -286,7 +333,7 @@ impl StressWorkspace {
                     StressEdgeTarget::ExternalBond(id) => FractureTarget::ExternalBond(id),
                     StressEdgeTarget::Connection(id) => FractureTarget::Connection(id),
                 },
-                health_loss: settings.damage_per_overload,
+                health_loss,
                 effective_length_loss,
                 source: *source_by_actor.get(&actor).unwrap_or(&DamageSource::Stress),
             };
@@ -531,10 +578,14 @@ fn solve_family_system(
         });
     }
 
+    let mut is_impact_node = vec![false; nodes.len()];
     for input in inputs {
         if let Some(&idx) = node_idx_by_id.get(&input.node) {
             if valid_vec2(input.force) {
                 nodes[idx].force += input.force;
+            }
+            if input.source == DamageSource::ContactImpulse {
+                is_impact_node[idx] = true;
             }
         }
     }
@@ -549,7 +600,21 @@ fn solve_family_system(
         }
     }
 
-    let gravity_active = settings.enable_gravity
+    let has_contact_impulse = inputs
+        .iter()
+        .any(|input| input.source == DamageSource::ContactImpulse);
+    let inertial_gamma = if has_contact_impulse
+        && settings.impact_inertial_stiffness.is_finite()
+        && settings.impact_inertial_stiffness > 0.0
+    {
+        settings.impact_inertial_stiffness as f64
+    } else {
+        0.0
+    };
+    let incremental_dynamic_impact = inertial_gamma > 0.0 && context.load_baseline.is_some();
+
+    let gravity_active = !incremental_dynamic_impact
+        && settings.enable_gravity
         && valid_vec2(context.gravity)
         && (context.gravity.x != 0.0 || context.gravity.y != 0.0);
     if gravity_active {
@@ -660,11 +725,17 @@ fn solve_family_system(
                     }
                 }
             }
+            if inertial_gamma > 0.0 && !is_impact_node[ni] {
+                // Screened inertial localization on surrounding nodes while keeping struck node force full.
+                d[0][0] *= 1.0 + inertial_gamma;
+                d[1][1] *= 1.0 + inertial_gamma;
+                d[2][2] *= 1.0 + inertial_gamma;
+            }
             nodes[ni].d_inv = invert_3x3(d);
         }
 
-        // Coarse L2 displacement warmstart on large components.
-        if comp_nodes.len() > 16 && settings.max_iterations >= 2 {
+        // Coarse L2 displacement warmstart on large components (skip for localized transient impacts).
+        if inertial_gamma == 0.0 && comp_nodes.len() > 16 && settings.max_iterations >= 2 {
             coarse_rbsm_warmstart(comp_nodes, &comp_edges, &mut nodes, &edges);
         }
 

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rapier2d::prelude::*;
@@ -62,6 +62,7 @@ pub struct QuickImpactSettings {
     pub softened_restitution_scale: f32,
     pub suppress_tunnel_window_frames: u16,
     pub yield_cap_enabled: bool,
+    pub contact_force_scale: f32,
 }
 
 impl Default for QuickImpactSettings {
@@ -80,6 +81,7 @@ impl Default for QuickImpactSettings {
             softened_restitution_scale: 0.0,
             suppress_tunnel_window_frames: 0,
             yield_cap_enabled: false,
+            contact_force_scale: 1.0,
         }
     }
 }
@@ -122,6 +124,7 @@ pub struct FxContactHooks {
     registry: Arc<RwLock<ContactMaterialRegistry>>,
     pre_solver_cache: Arc<Mutex<Vec<PreSolverContactMapping>>>,
     observations: Arc<Mutex<Vec<HookObservation>>>,
+    record_observations: Arc<AtomicBool>,
     current_tick: Arc<AtomicU64>,
     suppress_tunnel_windows: Arc<Mutex<BTreeMap<SuppressTunnelWindowKey, u64>>>,
 }
@@ -138,8 +141,19 @@ impl FxContactHooks {
             registry: Arc::new(RwLock::new(ContactMaterialRegistry::default())),
             pre_solver_cache: Arc::new(Mutex::new(Vec::new())),
             observations: Arc::new(Mutex::new(Vec::new())),
+            record_observations: Arc::new(AtomicBool::new(true)),
             current_tick: Arc::new(AtomicU64::new(0)),
             suppress_tunnel_windows: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn set_observation_recording_enabled(&self, enabled: bool) {
+        self.record_observations.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.observations
+                .lock()
+                .expect("contact hook observations poisoned")
+                .clear();
         }
     }
 
@@ -338,6 +352,7 @@ impl FxContactHooks {
             *rigid.restitution = properties.restitution;
         }
         let settings = registry.quick_impact_settings;
+        let mut yield_cap_per_contact = None;
         if settings.yield_cap_enabled && !pair_contains_small_debris {
             let mut min_yield_impulse = f32::INFINITY;
             for mapping in &mappings {
@@ -348,7 +363,8 @@ impl FxContactHooks {
                     .get(&(collider_key(mapping.destructible_collider), destructible_subshape))
                 {
                     let h = hardness_for_mapping(*mapping, context, &registry);
-                    let j_yield = (f_yield * registry.dt.max(1e-4) / h.max(0.05)).max(1e-4);
+                    let scale = settings.contact_force_scale.max(1e-6);
+                    let j_yield = (f_yield * registry.dt.max(1e-4) / (h.max(0.05) * scale)).max(1e-4);
                     min_yield_impulse = min_yield_impulse.min(j_yield);
                 }
             }
@@ -356,6 +372,7 @@ impl FxContactHooks {
                 let rigid = context.rigid_mut().unwrap();
                 let active_count = rigid.solver_contacts.len().max(1) as f32;
                 let per_contact_cap = (min_yield_impulse / active_count).max(1e-4);
+                yield_cap_per_contact = Some(per_contact_cap);
                 let cids: Vec<u32> = rigid
                     .solver_contacts
                     .iter()
@@ -423,6 +440,7 @@ impl FxContactHooks {
                 used_fallback: voxel.is_none(),
                 solver_contact_count: after,
                 solver_contact_ids: solver_contact_ids.clone(),
+                yield_cap_per_contact,
             };
             cache.push(cached.clone());
             cached_mappings.push(cached);
@@ -430,30 +448,32 @@ impl FxContactHooks {
         drop(registry);
         drop(cache);
 
-        let mut observations = self
-            .observations
-            .lock()
-            .expect("contact hook observations poisoned");
-        for cached in cached_mappings {
-            observations.push(HookObservation {
-                collider1: context.collider1,
-                collider2: context.collider2,
-                before_solver_contacts: before,
-                after_solver_contacts: after,
-                cache_pair_key: cached.stable_key.pair,
-                cache_sequence: cached.stable_key.sequence,
-                side: cached.pair.side,
-                destructible_collider: cached.pair.destructible_collider,
-                other_collider: cached.pair.other_collider,
-                subshape: cached.destructible_subshape,
-                friction: properties.friction,
-                restitution: properties.restitution,
-                material: cached.material,
-                voxel: cached.voxel,
-                actor_metadata: cached.actor_metadata,
-                quick_impact: cached.quick_impact,
-                used_fallback: cached.used_fallback,
-            });
+        if self.record_observations.load(Ordering::Relaxed) {
+            let mut observations = self
+                .observations
+                .lock()
+                .expect("contact hook observations poisoned");
+            for cached in cached_mappings {
+                observations.push(HookObservation {
+                    collider1: context.collider1,
+                    collider2: context.collider2,
+                    before_solver_contacts: before,
+                    after_solver_contacts: after,
+                    cache_pair_key: cached.stable_key.pair,
+                    cache_sequence: cached.stable_key.sequence,
+                    side: cached.pair.side,
+                    destructible_collider: cached.pair.destructible_collider,
+                    other_collider: cached.pair.other_collider,
+                    subshape: cached.destructible_subshape,
+                    friction: properties.friction,
+                    restitution: properties.restitution,
+                    material: cached.material,
+                    voxel: cached.voxel,
+                    actor_metadata: cached.actor_metadata,
+                    quick_impact: cached.quick_impact,
+                    used_fallback: cached.used_fallback,
+                });
+            }
         }
     }
 }
@@ -573,6 +593,11 @@ fn sanitize_quick_impact_settings(mut settings: QuickImpactSettings) -> QuickImp
     settings.stress_force_scale = settings.stress_force_scale.max(0.0);
     settings.softened_friction_scale = settings.softened_friction_scale.clamp(0.0, 1.0);
     settings.softened_restitution_scale = settings.softened_restitution_scale.clamp(0.0, 1.0);
+    settings.contact_force_scale = if settings.contact_force_scale.is_finite() {
+        settings.contact_force_scale.clamp(1e-6, 1e6)
+    } else {
+        1.0
+    };
     settings
 }
 

@@ -278,6 +278,7 @@ pub struct StressSettingsSnapshot {
     pub max_iterations: u16,
     pub convergence_epsilon: f32,
     pub enable_gravity: bool,
+    pub impact_inertial_stiffness: f32,
 }
 
 impl From<StressSettings> for StressSettingsSnapshot {
@@ -296,6 +297,7 @@ impl From<StressSettings> for StressSettingsSnapshot {
             max_iterations: value.max_iterations,
             convergence_epsilon: value.convergence_epsilon,
             enable_gravity: value.enable_gravity,
+            impact_inertial_stiffness: value.impact_inertial_stiffness,
         }
     }
 }
@@ -316,6 +318,7 @@ impl From<StressSettingsSnapshot> for StressSettings {
             max_iterations: value.max_iterations,
             convergence_epsilon: value.convergence_epsilon,
             enable_gravity: value.enable_gravity,
+            impact_inertial_stiffness: value.impact_inertial_stiffness,
         }
     }
 }
@@ -703,6 +706,7 @@ fn write_stress(
     writer.u16(settings.max_iterations);
     writer.f32(settings.convergence_epsilon)?;
     writer.u8(u8::from(settings.enable_gravity));
+    writer.f32(settings.impact_inertial_stiffness)?;
     Ok(())
 }
 
@@ -725,6 +729,7 @@ fn read_stress(reader: &mut Reader<'_>) -> Result<StressSettingsSnapshot, FxRapi
             1 => true,
             _ => return Err(FxRapierSnapshotError::InvalidValue("stress.enable_gravity")),
         },
+        impact_inertial_stiffness: reader.f32("stress.impact_inertial_stiffness")?,
     };
     Ok(settings)
 }
@@ -746,6 +751,7 @@ fn write_quick_impact_settings(
     writer.f32(settings.softened_restitution_scale)?;
     writer.u16(settings.suppress_tunnel_window_frames);
     writer.u8(u8::from(settings.yield_cap_enabled));
+    writer.f32(settings.contact_force_scale)?;
     Ok(())
 }
 
@@ -767,6 +773,7 @@ fn read_quick_impact_settings(
         softened_restitution_scale: reader.f32("quick_impact.softened_restitution_scale")?,
         suppress_tunnel_window_frames: reader.u16("quick_impact.suppress_tunnel_window_frames")?,
         yield_cap_enabled: read_bool(reader, "quick_impact.yield_cap_enabled")?,
+        contact_force_scale: reader.f32("quick_impact.contact_force_scale")?,
     })
 }
 

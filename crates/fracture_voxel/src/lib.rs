@@ -2648,6 +2648,7 @@ fn build_authored_chunks(
                 if l1_of_node[seed] != usize::MAX {
                     continue;
                 }
+                let seed_mat = material_by_node[&nodes[seed]];
                 let g_idx = l1_members.len();
                 let mut members = vec![seed];
                 l1_of_node[seed] = g_idx;
@@ -2655,7 +2656,9 @@ fn build_authored_chunks(
                     let mut best: Option<(u32, usize)> = None;
                     for &m in &members {
                         for (&nbr, &w_edge) in &node_adj[m] {
-                            if l1_of_node[nbr] == usize::MAX {
+                            if l1_of_node[nbr] == usize::MAX
+                                && material_by_node[&nodes[nbr]] == seed_mat
+                            {
                                 if best.is_none_or(|(bw, bi)| (w_edge, usize::MAX - nbr) > (bw, usize::MAX - bi)) {
                                     best = Some((w_edge, nbr));
                                 }
@@ -2675,9 +2678,10 @@ fn build_authored_chunks(
             let mut l1_adj: Vec<BTreeMap<usize, u32>> = vec![BTreeMap::new(); l1_cnt];
             for (ia, edges) in node_adj.iter().enumerate() {
                 let ga = l1_of_node[ia];
+                let ma = material_by_node[&nodes[ia]];
                 for (&ib, &w_edge) in edges {
                     let gb = l1_of_node[ib];
-                    if ga != gb {
+                    if ga != gb && ma == material_by_node[&nodes[ib]] {
                         *l1_adj[ga].entry(gb).or_insert(0) += w_edge;
                     }
                 }
@@ -2818,9 +2822,9 @@ fn apply_hierarchy_lca_bond_multipliers(core: &mut FxAsset) {
         ) {
             (Some(&(l1_a, l2_a)), Some(&(l1_b, l2_b))) => {
                 if l1_a == l1_b {
-                    2.5
+                    3.8
                 } else if l2_a == l2_b {
-                    1.65
+                    2.2
                 } else {
                     1.0
                 }
