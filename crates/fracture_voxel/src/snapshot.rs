@@ -45,10 +45,10 @@ impl AuthoredVoxelAsset {
         writer.u32(self.height);
         writer.f32(self.core.voxel_size(), "voxel_size")?;
         write_bool_vec(&mut writer, &self.occupancy())?;
-        write_u16_vec(&mut writer, &self.fracture_material)?;
-        write_u16_vec(&mut writer, &self.contact_material)?;
-        write_u32_vec(&mut writer, &self.external_id)?;
-        match &self.orientation {
+        write_u16_vec(&mut writer, &self.materials.fracture_material)?;
+        write_u16_vec(&mut writer, &self.materials.contact_material)?;
+        write_u32_vec(&mut writer, &self.materials.external_id)?;
+        match &self.materials.orientation {
             Some(map) => {
                 writer.u8(1);
                 write_u16_vec(&mut writer, map)?;
@@ -152,13 +152,15 @@ impl AuthoredVoxelAsset {
                 width,
                 height,
             ),
-            core,
+            core: Arc::new(core),
             width,
             height,
-            contact_material: encoded_contact_material.clone(),
-            fracture_material: encoded_fracture_material.clone(),
-            external_id: encoded_external_id.clone(),
-            orientation: encoded_orientation.clone(),
+            materials: Arc::new(VoxelMaterialMaps {
+                contact_material: encoded_contact_material.clone(),
+                fracture_material: encoded_fracture_material.clone(),
+                external_id: encoded_external_id.clone(),
+                orientation: encoded_orientation.clone(),
+            }),
             default_bond_health,
             default_tension_limit,
             default_shear_limit,
@@ -225,10 +227,7 @@ fn validate_restored_matches_encoded(
         core: asset.core.clone(),
         width,
         height,
-        contact_material: contact_material.to_vec(),
-        fracture_material: fracture_material.to_vec(),
-        external_id: external_id.to_vec(),
-        orientation: orientation.map(|map| map.to_vec()),
+        materials: Arc::clone(&asset.materials),
         summaries: node_summaries(&asset.core, contact_material, external_id, width),
         bond_summaries: bond_summaries(&asset.core, contact_material, external_id, width, height),
         default_bond_health,

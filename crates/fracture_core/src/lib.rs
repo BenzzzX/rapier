@@ -176,6 +176,7 @@ pub struct DenseOccupancy {
     width: u32,
     height: u32,
     cells: Vec<bool>,
+    occupied_count: usize,
 }
 
 impl DenseOccupancy {
@@ -190,6 +191,7 @@ impl DenseOccupancy {
         Ok(Self {
             width,
             height,
+            occupied_count: cells.iter().filter(|cell| **cell).count(),
             cells,
         })
     }
@@ -233,6 +235,10 @@ impl DenseOccupancy {
 
     fn index(&self, coord: GridCoord) -> usize {
         coord.y as usize * self.width as usize + coord.x as usize
+    }
+
+    pub fn occupied_count(&self) -> usize {
+        self.occupied_count
     }
 
     pub fn occupied_voxels(&self) -> impl Iterator<Item = GridCoord> + '_ {
@@ -320,6 +326,7 @@ pub struct FxAsset {
     node_bond_offsets: Vec<u32>,
     node_bond_ids: Vec<BondId>,
     coarse_cluster_of_node: Vec<u32>,
+    node_rest_centers: Vec<Vec2>,
 }
 
 #[derive(Clone, Debug)]
@@ -494,6 +501,7 @@ impl FxAsset {
             node_bond_offsets: Vec::new(),
             node_bond_ids: Vec::new(),
             coarse_cluster_of_node: Vec::new(),
+            node_rest_centers: Vec::new(),
         };
         asset.internal_bonds = asset.generate_internal_bonds(
             desc.default_bond_health,
@@ -507,6 +515,16 @@ impl FxAsset {
     }
 
     pub(crate) fn rebuild_caches(&mut self) {
+        self.node_rest_centers = self
+            .support_nodes
+            .iter()
+            .map(|node| {
+                let sum = node.voxels.iter().fold(Vec2::ZERO, |acc, voxel| {
+                    acc + voxel.center(self.voxel_size)
+                });
+                sum * (1.0 / node.voxels.len().max(1) as f32)
+            })
+            .collect();
         let n_nodes = self.support_nodes.len();
         let mut counts = vec![0u32; n_nodes];
         for bond in &self.internal_bonds {
@@ -1962,9 +1980,6 @@ impl FxFamily {
             next_actor_id: actor.0.saturating_add(1),
             next_event_id: 0,
         };
-        self.asset.validate()?;
-        child_family.asset.validate()?;
-
         Ok(ExtractActorAsFamilyResult {
             family: child_family,
             moved_actor: actor,
@@ -2343,37 +2358,34 @@ fn build_asset_node_subset(
     nodes: &BTreeSet<SupportNodeId>,
     alive_mask: Option<&[u64]>,
 ) -> Result<FxAsset, ValidationError> {
-    let mut occupancy = source.occupancy.cells().to_vec();
-    let mut voxel_to_node = source.voxel_to_node.clone();
+    let width = source.occupancy.width as usize;
+    let cell_count = source.occupancy.cells().len();
+    let mut occupancy = vec![false; cell_count];
+    let mut voxel_to_node = vec![None; cell_count];
     let mut live_nodes = BTreeSet::new();
-    for (idx, owner) in voxel_to_node.iter_mut().enumerate() {
-        let is_alive = alive_mask.is_none_or(|mask| {
-            let word = idx >> 6;
-            word < mask.len() && (mask[word] & (1u64 << (idx & 63))) != 0
-        });
-        if !is_alive || owner.is_none_or(|node| !nodes.contains(&node)) {
-            *owner = None;
-            occupancy[idx] = false;
-        } else if let Some(node_id) = *owner {
-            live_nodes.insert(node_id);
-        }
-    }
-
     let mut support_nodes = Vec::new();
     for node in &source.support_nodes {
-        if live_nodes.contains(&node.id) {
-            let mut cloned = node.clone();
-            if let Some(mask) = alive_mask {
-                let width = source.occupancy.width as usize;
-                cloned.voxels.retain(|v| {
-                    let idx = v.y as usize * width + v.x as usize;
-                    let word = idx >> 6;
-                    word < mask.len() && (mask[word] & (1u64 << (idx & 63))) != 0
-                });
+        if !nodes.contains(&node.id) {
+            continue;
+        }
+        let mut subset = node.clone();
+        subset.voxels.retain(|coord| {
+            let idx = coord.y as usize * width + coord.x as usize;
+            if alive_mask.is_some_and(|mask| mask.get(idx >> 6).is_none_or(|word| word & (1u64 << (idx & 63)) == 0)) {
+                return false;
             }
-            if !cloned.voxels.is_empty() {
-                support_nodes.push(cloned);
+            occupancy[idx] = true;
+            voxel_to_node[idx] = Some(node.id);
+            true
+        });
+        if !subset.voxels.is_empty() {
+            // Whole nodes inherit connectivity from the source asset. Erosion can cut a
+            // node in two, so check its remaining voxels before committing either family.
+            if subset.voxels.len() < node.voxels.len() {
+                validate_four_neighbor_connected(&subset.voxels)?;
             }
+            live_nodes.insert(node.id);
+            support_nodes.push(subset);
         }
     }
 
@@ -2429,8 +2441,12 @@ fn build_asset_node_subset(
         node_bond_offsets: Vec::new(),
         node_bond_ids: Vec::new(),
         coarse_cluster_of_node: Vec::new(),
+        node_rest_centers: Vec::new(),
     };
     asset.rebuild_caches();
+    // Occupancy and node ownership were written together. Chunks retain their ancestors,
+    // and surviving bonds keep both endpoints and receive contiguous IDs.
+    #[cfg(debug_assertions)]
     asset.validate()?;
     Ok(asset)
 }
@@ -3110,9 +3126,18 @@ impl StressContext2D {
             .asset
             .support_nodes()
             .iter()
-            .filter_map(|node| {
-                if family.node_owner(node.id).is_none() {
+            .enumerate()
+            .filter_map(|(index, node)| {
+                if family.node_owner(node.id).is_none() || node.voxels.is_empty() {
                     return None;
+                }
+                if node.voxels.len() == usize::from(family.node_alive_counts[index]) {
+                    return Some(StressNodeContext2D {
+                        node: node.id,
+                        mass: node.voxels.len() as f32,
+                        position: family.asset.node_rest_centers[index],
+                        fixed: fixed_nodes.contains(&node.id),
+                    });
                 }
                 let (mass, weighted_position) = family.alive_voxels_of_node(node.id).fold(
                     (0.0, Vec2::ZERO),
@@ -8267,6 +8292,33 @@ mod tests {
     }
 
     #[test]
+    fn extracting_an_eroded_node_checks_connectivity_before_committing() {
+        let asset = asset_from_rows(&["###.#"], &[Some(0), Some(0), Some(0), None, Some(1)]);
+        for extracted in [FxActorId(0), FxActorId(1)] {
+            let mut family = family_for(asset.clone());
+            // Exercise the extraction boundary directly. Normal erosion also prunes
+            // disconnected islands and therefore cannot leave this mask behind.
+            family.alive_voxels[0] &= !(1 << 1);
+            family.node_alive_counts[0] = 2;
+            let before = family.clone();
+            assert!(matches!(
+                family.extract_actor_as_family(extracted, FxFamilyId(10)),
+                Err(FamilyExtractError::Validation(ValidationError::SupportNodeNotFourConnected(_)))
+            ));
+            assert_eq!(family, before);
+
+            let mut family = family_for(asset.clone());
+            family.remove_voxels(&[GridCoord::new(2, 0)]);
+            let result = family.extract_actor_as_family(extracted, FxFamilyId(10)).unwrap();
+            family.asset().validate().unwrap();
+            result.family.asset().validate().unwrap();
+            let total = family.asset().occupancy().occupied_count()
+                + result.family.asset().occupancy().occupied_count();
+            assert_eq!(total, 3);
+        }
+    }
+
+    #[test]
     fn phase1_thin_slice_generate_apply_stress_split() {
         let asset = asset_from_rows(&["####"], &[Some(0), Some(1), Some(2), Some(3)]);
         let mut family = family_for(asset);
@@ -8576,6 +8628,21 @@ mod tests {
             FractureTarget::Bond(neck_bond_id),
             "transverse impact on dumbbell bell must snap the narrow 1-voxel neck"
         );
+    }
+
+    #[test]
+    fn stress_context_tracks_mass_and_center_of_a_partially_eroded_node() {
+        let asset = asset_from_rows(&["####"], &[Some(0); 4]);
+        let voxel_size = asset.voxel_size();
+        let mut family = family_for(asset);
+        let initial = StressContext2D::from_family(&family);
+        assert_eq!(initial.nodes[0].mass, 4.0);
+        assert_eq!(initial.nodes[0].position, Vec2::new(2.0, 0.5) * voxel_size);
+
+        assert_eq!(family.remove_voxels(&[GridCoord::new(3, 0)]), 1);
+        let eroded = StressContext2D::from_family(&family);
+        assert_eq!(eroded.nodes[0].mass, 3.0);
+        assert_eq!(eroded.nodes[0].position, Vec2::new(1.5, 0.5) * voxel_size);
     }
 
     #[test]

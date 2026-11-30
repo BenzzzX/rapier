@@ -1386,7 +1386,7 @@ impl FxRapierWorld2D {
         let registry = registry_lock
             .read()
             .expect("contact material registry poisoned");
-        let pre_solver_contact_cache = self.hooks.pre_solver_contact_cache_snapshot();
+        let pre_solver_contact_cache = self.hooks.pre_solver_contacts();
         let quick_impact_settings = registry.quick_impact_settings;
         let quick_impacts = collect_quick_impact_inputs(
             self.tick,
@@ -1403,6 +1403,7 @@ impl FxRapierWorld2D {
             &registry,
             &pre_solver_contact_cache,
         );
+        drop(pre_solver_contact_cache);
         drop(registry);
         drop(registry_lock);
         let joint_feedback = collect_joint_feedback_stress(
@@ -1639,13 +1640,19 @@ impl FxRapierWorld2D {
         );
 
         for family_id in family_ids {
+            let commands = selected_by_family.get(&family_id);
+            let entry = &self.families[&family_id];
+            if commands.is_none_or(Vec::is_empty) && entry.family().dirty_actors().next().is_none() {
+                self.reconcile_static_anchor_body_policies(family_id)?;
+                continue;
+            }
             let parent_snapshots = self.snapshot_family_bodies(family_id);
             let (split_events, baseline_dirty) = {
                 let Some(entry) = self.families.get_mut(&family_id) else {
                     return Err(FxRapierError::UnknownFamily(family_id));
                 };
                 let mut baseline_dirty = false;
-                if let Some(commands) = selected_by_family.get(&family_id) {
+                if let Some(commands) = commands {
                     let fracture_events = apply_fracture_commands(entry.family_mut(), commands);
                     baseline_dirty |= !fracture_events.is_empty();
                     report.fracture_events.extend(fracture_events);
@@ -2996,37 +3003,16 @@ impl FxRapierWorld2D {
     }
 
     fn sync_family_actors(&mut self, family_id: FxFamilyId) -> Result<(), FxRapierError> {
-        let actor_ids = self
-            .families
-            .get(&family_id)
-            .ok_or(FxRapierError::UnknownFamily(family_id))?
-            .family()
-            .actors()
-            .map(|(id, _)| *id)
+        let entry = self.families.get(&family_id).ok_or(FxRapierError::UnknownFamily(family_id))?;
+        let missing = entry.family().actors()
+            .filter_map(|(actor, _)| (!entry.physics.contains_key(actor)).then_some(*actor))
             .collect::<Vec<_>>();
-        for actor_id in actor_ids {
-            if self.actor_handles(family_id, actor_id).is_none() {
-                self.rebuild_actor_handles(family_id, actor_id, None)?;
-            }
+        let stale = entry.physics.keys()
+            .filter(|actor| entry.family().actor(**actor).is_none())
+            .copied().collect::<Vec<_>>();
+        for actor in missing {
+            self.rebuild_actor_handles(family_id, actor, None)?;
         }
-
-        let live = self
-            .families
-            .get(&family_id)
-            .ok_or(FxRapierError::UnknownFamily(family_id))?
-            .family()
-            .actors()
-            .map(|(id, _)| *id)
-            .collect::<BTreeSet<_>>();
-        let stale = self
-            .families
-            .get(&family_id)
-            .ok_or(FxRapierError::UnknownFamily(family_id))?
-            .physics
-            .keys()
-            .filter(|actor| !live.contains(actor))
-            .copied()
-            .collect::<Vec<_>>();
         for actor in stale {
             self.remove_actor_handles(family_id, actor);
         }
@@ -3717,14 +3703,16 @@ impl FxRapierWorld2D {
         &mut self,
         family_id: FxFamilyId,
     ) -> Result<(), FxRapierError> {
-        let (desired, live_actors) = {
+        let desired = {
             let entry = self
                 .families
                 .get(&family_id)
                 .ok_or(FxRapierError::UnknownFamily(family_id))?;
             let mut desired = BTreeMap::new();
-            for ((policy_family, bond_id), policy) in &self.static_anchor_policies {
-                if *policy_family != family_id || *policy == StaticAnchorBodyPolicy::Preserve {
+            for ((_, bond_id), policy) in self.static_anchor_policies.range(
+                (family_id, ExternalBondId(0))..=(family_id, ExternalBondId(u32::MAX)),
+            ) {
+                if *policy == StaticAnchorBodyPolicy::Preserve {
                     continue;
                 }
                 let Some(bond) = entry.family().external_bond(*bond_id) else {
@@ -3743,24 +3731,19 @@ impl FxRapierWorld2D {
                     })
                     .or_insert(*policy);
             }
-            let live_actors = entry
-                .family()
-                .actors()
-                .map(|(actor, _)| *actor)
-                .collect::<BTreeSet<_>>();
-            (desired, live_actors)
+            desired
         };
 
         let mut touched = desired.keys().copied().collect::<BTreeSet<_>>();
         touched.extend(
             self.applied_static_anchor_policies
-                .keys()
-                .filter_map(|(family, actor)| (*family == family_id).then_some(*actor)),
+                .range((family_id, FxActorId(0))..=(family_id, FxActorId(u32::MAX)))
+                .map(|((_, actor), _)| *actor),
         );
 
         for actor in touched {
             let key = (family_id, actor);
-            if !live_actors.contains(&actor) {
+            if self.families[&family_id].family().actor(actor).is_none() {
                 self.applied_static_anchor_policies.remove(&key);
                 self.static_anchor_body_baselines.remove(&key);
                 continue;

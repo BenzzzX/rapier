@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{hash_map::Entry, HashMap, VecDeque};
 
 use fracture_core::{
     CommandId, DamageSource, DeterministicOrderKey, FxFamily, FxFamilyId, StressInput, Vec2,
@@ -7,7 +7,7 @@ use rapier2d::prelude::*;
 
 use crate::contact_map::{
     ContactPairKey, ContactPairMapping, ContactPairSide, PreSolverContactMapping,
-    QuickImpactEstimate, collider_key, map_contact_pair_destructibles, stable_pair_key,
+    QuickImpactEstimate, collider_key, map_collider_destructibles, stable_pair_key,
 };
 use crate::hooks::ContactMaterialRegistry;
 
@@ -75,62 +75,49 @@ pub(crate) fn collect_contact_impulse_inputs(
     registry: &ContactMaterialRegistry,
     pre_solver_cache: &[PreSolverContactMapping],
 ) -> ContactImpulseReadback {
-    let cache = pre_solver_cache_index(pre_solver_cache);
-    let mut cache_cursors = BTreeMap::<CacheMatchKey, usize>::new();
-    let mut destructible_colliders = registry.collider_actors.keys().copied().collect::<Vec<_>>();
-    destructible_colliders.sort_unstable();
-
-    let mut seen = BTreeSet::new();
+    let mut cache = index_contacts_by_pair(pre_solver_cache);
     let mut out = Vec::new();
     let mut misses = Vec::new();
     let mut command_id = 0u32;
-    for key in destructible_colliders {
+    for &key in registry.collider_actors.keys() {
         let collider = ColliderHandle::from_raw_parts(key.0, key.1);
         for pair in narrow_phase.contact_pairs_with(collider) {
-            if !seen.insert(stable_pair_key(pair)) {
+            let sides = map_collider_destructibles(pair.collider1, pair.collider2, registry);
+            // Both destructible colliders see this pair. The registry visits the lower key first.
+            if sides[0].is_some() && sides[1].is_some()
+                && key != collider_key(pair.collider1).min(collider_key(pair.collider2))
+            {
                 continue;
             }
-            let mappings = map_contact_pair_destructibles(pair, registry);
+            let mappings = sides.map(|side| {
+                let mapping = side?;
+                let family_index = families.binary_search_by_key(&mapping.destructible.family, |&(id, _)| id).ok()?;
+                let actor = families[family_index].1.actor(mapping.destructible.actor)?;
+                Some((mapping, actor.owned_nodes.first().copied()))
+            });
+            let mut pair_contacts = cache.get_mut(&stable_pair_key(pair));
             for (manifold_index, manifold) in pair.manifolds().iter().enumerate() {
-                for mapping in mappings.iter().copied() {
-                    let Some((_, family)) = families
-                        .iter()
-                        .find(|(id, _)| *id == mapping.destructible.family)
-                    else {
-                        continue;
-                    };
-                    let Some(actor) = family.actor(mapping.destructible.actor) else {
-                        continue;
-                    };
+                for &(mapping, fallback_node) in mappings.iter().flatten() {
                     let (destructible_subshape, other_subshape) =
                         manifold_subshapes(mapping.side, manifold);
                     let match_key = CacheMatchKey {
-                        pair: stable_pair_key(pair),
                         side: mapping.side,
                         destructible_collider: collider_key(mapping.destructible_collider),
                         other_collider: collider_key(mapping.other_collider),
                         destructible_subshape,
                         other_subshape,
                     };
-                    let cached = consume_cache_entry(&cache, &mut cache_cursors, match_key);
-                    if cached.is_none() {
+                    let Some(cached) = pair_contacts.as_deref_mut().and_then(|contacts| contacts.take(match_key)) else {
                         collect_cache_misses(pair, manifold, mapping, manifold_index, &mut misses);
                         continue;
-                    }
-                    let cached = cached.expect("checked above");
+                    };
                     if cached.quick_impact.is_some() {
                         continue;
                     }
-                    let fallback_node = actor.owned_nodes.first().copied();
                     let Some(node) = cached.node.or(fallback_node) else {
                         continue;
                     };
-                    let solver_contact_ids = cached
-                        .solver_contact_ids
-                        .iter()
-                        .copied()
-                        .collect::<BTreeSet<_>>();
-                    if solver_contact_ids.is_empty() {
+                    if cached.solver_contact_mask == 0 {
                         continue;
                     }
                     let normal = manifold.data.normal;
@@ -145,7 +132,7 @@ pub(crate) fn collect_contact_impulse_inputs(
                         .max(1e-6);
                     let yield_boost = registry.quick_impact_settings.stress_force_scale.max(1.0);
                     for (contact_index, contact) in manifold.points.iter().enumerate() {
-                        if !solver_contact_ids.contains(&(contact_index as u32)) {
+                        if cached.solver_contact_mask & (1 << contact_index) == 0 {
                             continue;
                         }
                         let normal_impulse = contact.data.impulse;
@@ -223,12 +210,12 @@ pub(crate) fn collect_quick_impact_inputs(
 ) -> Vec<QuickImpactInput> {
     let mut out = Vec::new();
     let mut command_id = 0u32;
-    let mut sorted = pre_solver_cache.iter().collect::<Vec<_>>();
-    sorted.sort_by_key(|mapping| mapping.stable_key);
-    for cached in sorted {
-        let Some(estimate) = cached.quick_impact else {
-            continue;
-        };
+    let mut sorted = pre_solver_cache
+        .iter()
+        .filter_map(|mapping| mapping.quick_impact.map(|estimate| (mapping, estimate)))
+        .collect::<Vec<_>>();
+    sorted.sort_by_key(|(mapping, _)| mapping.stable_key);
+    for (cached, estimate) in sorted {
         let Some((_, family)) = families
             .iter()
             .find(|(id, _)| *id == cached.pair.destructible.family)
@@ -278,9 +265,8 @@ pub(crate) fn collect_quick_impact_inputs(
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CacheMatchKey {
-    pair: ContactPairKey,
     side: ContactPairSide,
     destructible_collider: (u32, u32),
     other_collider: (u32, u32),
@@ -288,41 +274,66 @@ struct CacheMatchKey {
     other_subshape: u32,
 }
 
-fn pre_solver_cache_index(
-    pre_solver_cache: &[PreSolverContactMapping],
-) -> BTreeMap<CacheMatchKey, Vec<&PreSolverContactMapping>> {
-    let mut cache = BTreeMap::<CacheMatchKey, Vec<&PreSolverContactMapping>>::new();
-    let mut sorted = pre_solver_cache.iter().collect::<Vec<_>>();
-    sorted.sort_by_key(|mapping| mapping.stable_key);
-    for mapping in sorted {
-        cache
-            .entry(CacheMatchKey {
-                pair: mapping.stable_key.pair,
-                side: mapping.pair.side,
-                destructible_collider: collider_key(mapping.pair.destructible_collider),
-                other_collider: collider_key(mapping.pair.other_collider),
-                destructible_subshape: mapping.destructible_subshape,
-                other_subshape: mapping.other_subshape,
-            })
-            .or_default()
-            .push(mapping);
+impl CacheMatchKey {
+    fn from_contact(contact: &PreSolverContactMapping) -> Self {
+        Self {
+            side: contact.pair.side,
+            destructible_collider: collider_key(contact.pair.destructible_collider),
+            other_collider: collider_key(contact.pair.other_collider),
+            destructible_subshape: contact.destructible_subshape,
+            other_subshape: contact.other_subshape,
+        }
     }
-    cache
 }
 
-fn consume_cache_entry<'a>(
-    cache: &BTreeMap<CacheMatchKey, Vec<&'a PreSolverContactMapping>>,
-    cursors: &mut BTreeMap<CacheMatchKey, usize>,
-    key: CacheMatchKey,
-) -> Option<&'a PreSolverContactMapping> {
-    let cursor = cursors.entry(key).or_default();
-    let entry = cache
-        .get(&key)
-        .and_then(|entries| entries.get(*cursor).copied());
-    if entry.is_some() {
-        *cursor += 1;
+// Hooks normally emit an entire collider pair in manifold order. Borrow that
+// run directly. CCD revisits or a changed manifold order use per-key FIFOs.
+enum PairContacts<'a> {
+    Ordered(&'a [PreSolverContactMapping]),
+    Indexed(HashMap<CacheMatchKey, VecDeque<&'a PreSolverContactMapping>>),
+}
+
+impl<'a> PairContacts<'a> {
+    fn index(&mut self) -> &mut HashMap<CacheMatchKey, VecDeque<&'a PreSolverContactMapping>> {
+        if let Self::Ordered(remaining) = self {
+            let mut map = HashMap::with_capacity(remaining.len());
+            for contact in remaining.iter() {
+                map.entry(CacheMatchKey::from_contact(contact)).or_insert_with(VecDeque::new).push_back(contact);
+            }
+            *self = Self::Indexed(map);
+        }
+        match self {
+            Self::Indexed(map) => map,
+            Self::Ordered(_) => unreachable!(),
+        }
     }
-    entry
+
+    fn take(&mut self, key: CacheMatchKey) -> Option<&'a PreSolverContactMapping> {
+        if let Self::Ordered(run) = self {
+            let (first, rest) = run.split_first()?;
+            if CacheMatchKey::from_contact(first) == key {
+                *run = rest;
+                return Some(first);
+            }
+        }
+        self.index().get_mut(&key)?.pop_front()
+    }
+}
+
+fn index_contacts_by_pair(contacts: &[PreSolverContactMapping]) -> HashMap<ContactPairKey, PairContacts<'_>> {
+    let mut pairs = HashMap::new();
+    for run in contacts.chunk_by(|a, b| a.stable_key.pair == b.stable_key.pair) {
+        match pairs.entry(run[0].stable_key.pair) {
+            Entry::Vacant(entry) => { entry.insert(PairContacts::Ordered(run)); }
+            Entry::Occupied(mut entry) => {
+                let map = entry.get_mut().index();
+                for contact in run {
+                    map.entry(CacheMatchKey::from_contact(contact)).or_default().push_back(contact);
+                }
+            }
+        }
+    }
+    pairs
 }
 
 fn manifold_subshapes(side: ContactPairSide, manifold: &ContactManifold) -> (u32, u32) {

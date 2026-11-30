@@ -5,6 +5,7 @@
 //! narrow core repair API.
 
 use std::cmp::Reverse;
+use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 use fracture_core::{
@@ -366,18 +367,25 @@ pub struct VoxelAssetMetrics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthoredVoxelAsset {
-    core: FxAsset,
+    core: Arc<FxAsset>,
     width: u32,
     height: u32,
-    contact_material: Vec<u16>,
-    fracture_material: Vec<u16>,
-    external_id: Vec<u32>,
-    orientation: Option<Vec<u16>>,
+    materials: Arc<VoxelMaterialMaps>,
     summaries: Vec<NodeAuthoringSummary>,
     bond_summaries: Vec<BondAuthoringSummary>,
     default_bond_health: f32,
     default_tension_limit: f32,
     default_shear_limit: f32,
+}
+
+// Split families retain the authored coordinate space. Their occupancy and graph
+// diverge, while these immutable material maps can be shared until an edit.
+#[derive(Clone, Debug, PartialEq)]
+struct VoxelMaterialMaps {
+    contact_material: Vec<u16>,
+    fracture_material: Vec<u16>,
+    external_id: Vec<u32>,
+    orientation: Option<Vec<u16>>,
 }
 
 impl AuthoredVoxelAsset {
@@ -394,15 +402,15 @@ impl AuthoredVoxelAsset {
     }
 
     pub fn fracture_material_map(&self) -> &[u16] {
-        &self.fracture_material
+        &self.materials.fracture_material
     }
 
     pub fn contact_material_map(&self) -> &[u16] {
-        &self.contact_material
+        &self.materials.contact_material
     }
 
     pub fn external_id_map(&self) -> &[u32] {
-        &self.external_id
+        &self.materials.external_id
     }
 
     pub fn width(&self) -> u32 {
@@ -414,18 +422,12 @@ impl AuthoredVoxelAsset {
     }
 
     pub fn orientation_map(&self) -> Option<&[u16]> {
-        self.orientation.as_deref()
+        self.materials.orientation.as_deref()
     }
 
     pub fn metrics(&self) -> VoxelAssetMetrics {
         VoxelAssetMetrics {
-            occupied_voxels: self
-                .core
-                .occupancy()
-                .cells()
-                .iter()
-                .filter(|cell| **cell)
-                .count(),
+            occupied_voxels: self.core.occupancy().occupied_count(),
             support_nodes: self.core.support_nodes().len(),
         }
     }
@@ -439,10 +441,10 @@ impl AuthoredVoxelAsset {
             coord,
             occupied: self.core.occupancy().cells()[idx],
             node: self.core.node_at(coord),
-            fracture_material: self.fracture_material[idx],
-            contact_material: self.contact_material[idx],
-            external_id: self.external_id[idx],
-            orientation: self.orientation.as_ref().map(|map| map[idx]),
+            fracture_material: self.materials.fracture_material[idx],
+            contact_material: self.materials.contact_material[idx],
+            external_id: self.materials.external_id[idx],
+            orientation: self.materials.orientation.as_ref().map(|map| map[idx]),
         })
     }
 
@@ -450,7 +452,7 @@ impl AuthoredVoxelAsset {
         validate_exact_cover(
             self.width,
             self.height,
-            &self.occupancy(),
+            self.core.occupancy().cells(),
             self.core.voxel_to_node_map(),
         )
     }
@@ -540,18 +542,12 @@ pub struct ExtractedVoxelRuntime {
 
 impl VoxelRuntime {
     pub fn instantiate(family_id: FxFamilyId, asset: AuthoredVoxelAsset) -> Self {
-        let family = FxFamily::instantiate(family_id, asset.core.clone());
+        let family = FxFamily::instantiate_shared(family_id, Arc::clone(&asset.core));
         Self::from_family(asset, family)
     }
 
     pub fn from_family(asset: AuthoredVoxelAsset, family: FxFamily) -> Self {
-        let mut voxel_owner = vec![None; cell_count(asset.width, asset.height)];
-        for coord in all_coords(asset.width, asset.height) {
-            let idx = index(asset.width, coord);
-            if let Some(node) = asset.core.node_at(coord) {
-                voxel_owner[idx] = family.node_owner(node);
-            }
-        }
+        let voxel_owner = voxel_owner_from_family(&asset, &family);
         let node_lineage = asset
             .core
             .support_nodes()
@@ -607,23 +603,18 @@ impl VoxelRuntime {
         actor: FxActorId,
         new_family_id: FxFamilyId,
     ) -> Result<ExtractedVoxelRuntime, VoxelError> {
-        let old_asset = self.asset.clone();
-        let old_node_lineage = self.node_lineage.clone();
         let extraction = self.family.extract_actor_as_family(actor, new_family_id)?;
+        let parent_asset = authored_asset_from_core(self.family.shared_asset(), &self.asset)?;
+        let child_asset = authored_asset_from_core(extraction.family.shared_asset(), &self.asset)?;
+        let child_lineage = filter_node_lineage(&self.node_lineage, child_asset.core().support_nodes());
 
-        self.asset = authored_asset_from_core(self.family.asset().clone(), &old_asset)?;
-        self.voxel_owner = voxel_owner_from_family(&self.asset, &self.family);
-        self.node_lineage =
-            filter_node_lineage(&old_node_lineage, self.asset.core().support_nodes());
+        self.node_lineage = filter_node_lineage(&self.node_lineage, parent_asset.core().support_nodes());
+        self.voxel_owner = voxel_owner_from_family(&parent_asset, &self.family);
+        self.asset = parent_asset;
         self.last_repair = None;
 
-        let child_asset = authored_asset_from_core(extraction.family.asset().clone(), &old_asset)?;
         let mut child_runtime = VoxelRuntime::from_family(child_asset, extraction.family);
-        child_runtime.node_lineage = filter_node_lineage(
-            &old_node_lineage,
-            child_runtime.asset.core().support_nodes(),
-        );
-        child_runtime.last_repair = None;
+        child_runtime.node_lineage = child_lineage;
 
         Ok(ExtractedVoxelRuntime {
             runtime: child_runtime,
@@ -656,10 +647,10 @@ impl VoxelRuntime {
         let new_occupancy = asset.occupancy();
         let mut state = RuntimeUpdateState {
             occupancy: new_occupancy.clone(),
-            fracture_material: asset.fracture_material.clone(),
-            contact_material: asset.contact_material.clone(),
-            external_id: asset.external_id.clone(),
-            orientation: asset.orientation.clone(),
+            fracture_material: asset.materials.fracture_material.clone(),
+            contact_material: asset.materials.contact_material.clone(),
+            external_id: asset.materials.external_id.clone(),
+            orientation: asset.materials.orientation.clone(),
             voxel_owner: old_voxel_owner.clone(),
             edited: Vec::new(),
             dirty_actors: BTreeSet::new(),
@@ -764,10 +755,10 @@ impl VoxelRuntime {
 
         let mut state = RuntimeUpdateState {
             occupancy: old_asset.occupancy(),
-            fracture_material: old_asset.fracture_material.clone(),
-            contact_material: old_asset.contact_material.clone(),
-            external_id: old_asset.external_id.clone(),
-            orientation: old_asset.orientation.clone(),
+            fracture_material: old_asset.materials.fracture_material.clone(),
+            contact_material: old_asset.materials.contact_material.clone(),
+            external_id: old_asset.materials.external_id.clone(),
+            orientation: old_asset.materials.orientation.clone(),
             voxel_owner: self.voxel_owner.clone(),
             edited: Vec::new(),
             dirty_actors: BTreeSet::new(),
@@ -951,7 +942,7 @@ impl VoxelRuntime {
             .collect::<Vec<_>>();
 
         let plan = RepairPlan {
-            asset: repair.asset.core.clone(),
+            asset: repair.asset.core.as_ref().clone(),
             node_owners: repair.node_owners,
             node_states: repair.node_states,
             bond_states: repair.bond_states,
@@ -990,30 +981,27 @@ impl VoxelRuntime {
 }
 
 fn authored_asset_from_core(
-    core: FxAsset,
+    core: Arc<FxAsset>,
     metadata_source: &AuthoredVoxelAsset,
 ) -> Result<AuthoredVoxelAsset, VoxelError> {
     let asset = AuthoredVoxelAsset {
         summaries: node_summaries(
             &core,
-            &metadata_source.contact_material,
-            &metadata_source.external_id,
+            &metadata_source.materials.contact_material,
+            &metadata_source.materials.external_id,
             metadata_source.width,
         ),
         bond_summaries: bond_summaries(
             &core,
-            &metadata_source.contact_material,
-            &metadata_source.external_id,
+            &metadata_source.materials.contact_material,
+            &metadata_source.materials.external_id,
             metadata_source.width,
             metadata_source.height,
         ),
         core,
         width: metadata_source.width,
         height: metadata_source.height,
-        contact_material: metadata_source.contact_material.clone(),
-        fracture_material: metadata_source.fracture_material.clone(),
-        external_id: metadata_source.external_id.clone(),
-        orientation: metadata_source.orientation.clone(),
+        materials: Arc::clone(&metadata_source.materials),
         default_bond_health: metadata_source.default_bond_health,
         default_tension_limit: metadata_source.default_tension_limit,
         default_shear_limit: metadata_source.default_shear_limit,
@@ -1027,10 +1015,10 @@ fn voxel_owner_from_family(
     family: &FxFamily,
 ) -> Vec<Option<FxActorId>> {
     let mut voxel_owner = vec![None; cell_count(asset.width, asset.height)];
-    for coord in all_coords(asset.width, asset.height) {
-        let idx = index(asset.width, coord);
-        if let Some(node) = asset.core.node_at(coord) {
-            voxel_owner[idx] = family.node_owner(node);
+    for node in asset.core.support_nodes() {
+        let owner = family.node_owner(node.id);
+        for &coord in &node.voxels {
+            voxel_owner[index(asset.width, coord)] = owner;
         }
     }
     voxel_owner
@@ -1097,13 +1085,15 @@ pub fn author_voxel_asset_with_options(
             input.width,
             input.height,
         ),
-        core,
+        core: Arc::new(core),
         width: input.width,
         height: input.height,
-        contact_material: input.contact_material,
-        fracture_material: input.fracture_material,
-        external_id: input.external_id,
-        orientation: input.orientation,
+        materials: Arc::new(VoxelMaterialMaps {
+            contact_material: input.contact_material,
+            fracture_material: input.fracture_material,
+            external_id: input.external_id,
+            orientation: input.orientation,
+        }),
         default_bond_health: input.default_bond_health,
         default_tension_limit: input.default_tension_limit,
         default_shear_limit: input.default_shear_limit,
@@ -1350,13 +1340,15 @@ fn build_repaired_topology(input: RepairBuildInput<'_>) -> Result<RepairBuildOut
             input.width,
             input.height,
         ),
-        core,
+        core: Arc::new(core),
         width: input.width,
         height: input.height,
-        contact_material: input.contact_material.to_vec(),
-        fracture_material: input.fracture_material.to_vec(),
-        external_id: input.external_id.to_vec(),
-        orientation: input.orientation.cloned(),
+        materials: Arc::new(VoxelMaterialMaps {
+            contact_material: input.contact_material.to_vec(),
+            fracture_material: input.fracture_material.to_vec(),
+            external_id: input.external_id.to_vec(),
+            orientation: input.orientation.cloned(),
+        }),
         default_bond_health: input.default_bond_health,
         default_tension_limit: input.default_tension_limit,
         default_shear_limit: input.default_shear_limit,
@@ -3076,40 +3068,27 @@ fn edge_voxels_for_bond(
     node_b: SupportNodeId,
     edge: fracture_core::InterfaceEdge,
 ) -> Option<(GridCoord, GridCoord)> {
-    let candidates = edge_adjacent_voxels(width, height, edge);
-    for (left, right) in candidates {
-        let left_node = core.node_at(left)?;
-        let right_node = core.node_at(right)?;
-        if left_node == node_a && right_node == node_b {
-            return Some((left, right));
-        }
-        if left_node == node_b && right_node == node_a {
-            return Some((right, left));
-        }
-    }
-    None
-}
-
-fn edge_adjacent_voxels(
-    width: u32,
-    height: u32,
-    edge: fracture_core::InterfaceEdge,
-) -> Vec<(GridCoord, GridCoord)> {
-    let mut out = Vec::with_capacity(1);
-    if edge.start.x == edge.end.x {
+    let (left, right) = if edge.start.x == edge.end.x {
         let x = edge.start.x;
         let y = edge.start.y.min(edge.end.y);
-        if x > 0 && x < width && y < height {
-            out.push((GridCoord::new(x - 1, y), GridCoord::new(x, y)));
-        }
+        if x == 0 || x >= width || y >= height { return None; }
+        (GridCoord::new(x - 1, y), GridCoord::new(x, y))
     } else if edge.start.y == edge.end.y {
         let x = edge.start.x.min(edge.end.x);
         let y = edge.start.y;
-        if y > 0 && y < height && x < width {
-            out.push((GridCoord::new(x, y - 1), GridCoord::new(x, y)));
-        }
+        if y == 0 || y >= height || x >= width { return None; }
+        (GridCoord::new(x, y - 1), GridCoord::new(x, y))
+    } else {
+        return None;
+    };
+    let owners = (core.node_at(left)?, core.node_at(right)?);
+    if owners == (node_a, node_b) {
+        Some((left, right))
+    } else if owners == (node_b, node_a) {
+        Some((right, left))
+    } else {
+        None
     }
-    out
 }
 
 fn dominant_by_count<I>(values: I) -> Option<u16>
@@ -3376,13 +3355,15 @@ mod tests {
                 input.width,
                 input.height,
             ),
-            core,
+            core: Arc::new(core),
             width: input.width,
             height: input.height,
-            contact_material: input.contact_material,
-            fracture_material: input.fracture_material,
-            external_id: input.external_id,
-            orientation: input.orientation,
+            materials: Arc::new(VoxelMaterialMaps {
+                contact_material: input.contact_material,
+                fracture_material: input.fracture_material,
+                external_id: input.external_id,
+                orientation: input.orientation,
+            }),
             default_bond_health: input.default_bond_health,
             default_tension_limit: input.default_tension_limit,
             default_shear_limit: input.default_shear_limit,

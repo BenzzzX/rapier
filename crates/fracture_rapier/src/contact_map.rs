@@ -5,7 +5,7 @@ use crate::hooks::ContactMaterialRegistry;
 
 pub type ContactPairKey = ((u32, u32), (u32, u32));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContactPairSide {
     Collider1,
     Collider2,
@@ -65,11 +65,9 @@ pub struct PreSolverContactMapping {
     pub material: u16,
     pub voxel: Option<VoxelContact>,
     pub node: Option<fracture_core::SupportNodeId>,
-    pub actor_metadata: Option<DestructibleActorContactMetadata>,
     pub quick_impact: Option<QuickImpactEstimate>,
     pub used_fallback: bool,
-    pub solver_contact_count: usize,
-    pub solver_contact_ids: Vec<u32>,
+    pub solver_contact_mask: u32,
     pub yield_cap_per_contact: Option<f32>,
 }
 
@@ -95,41 +93,28 @@ pub(crate) fn map_contact_pair(
     pair: &ContactPair,
     registry: &ContactMaterialRegistry,
 ) -> Option<ContactPairMapping> {
-    map_contact_pair_destructibles(pair, registry)
-        .into_iter()
+    map_collider_destructibles(pair.collider1, pair.collider2, registry)
+        .into_iter().flatten()
         .next()
 }
 
-pub(crate) fn map_contact_pair_destructibles(
-    pair: &ContactPair,
+pub(crate) fn map_collider_destructibles(
+    collider1: ColliderHandle,
+    collider2: ColliderHandle,
     registry: &ContactMaterialRegistry,
-) -> Vec<ContactPairMapping> {
-    let c1 = registry
-        .collider_actors
-        .get(&collider_key(pair.collider1))
-        .copied();
-    let c2 = registry
-        .collider_actors
-        .get(&collider_key(pair.collider2))
-        .copied();
-    let mut out = Vec::new();
-    if let Some(destructible) = c1 {
-        out.push(ContactPairMapping {
+) -> [Option<ContactPairMapping>; 2] {
+    let mapping = |collider, other, side| {
+        registry.collider_actors.get(&collider_key(collider)).map(|&destructible| ContactPairMapping {
             destructible,
-            destructible_collider: pair.collider1,
-            other_collider: pair.collider2,
-            side: ContactPairSide::Collider1,
-        });
-    }
-    if let Some(destructible) = c2 {
-        out.push(ContactPairMapping {
-            destructible,
-            destructible_collider: pair.collider2,
-            other_collider: pair.collider1,
-            side: ContactPairSide::Collider2,
-        });
-    }
-    out
+            destructible_collider: collider,
+            other_collider: other,
+            side,
+        })
+    };
+    [
+        mapping(collider1, collider2, ContactPairSide::Collider1),
+        mapping(collider2, collider1, ContactPairSide::Collider2),
+    ]
 }
 
 pub(crate) fn stable_pair_key(pair: &ContactPair) -> ContactPairKey {

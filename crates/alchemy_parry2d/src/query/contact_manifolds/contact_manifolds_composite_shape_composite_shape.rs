@@ -1,3 +1,4 @@
+use super::contact_manifold::ManifoldOrder;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -96,7 +97,7 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
 
     // Traverse bvh1 first.
     let ls_aabb2_1 = ls_aabb2.transform_by(&pos12).loosened(prediction);
-    let mut old_manifolds = core::mem::take(manifolds);
+    let mut order = ManifoldOrder::new();
     let deformable = composite1.is_deformable() || composite2.is_deformable();
 
     let mut leaf_fn1 = |leaf1: u32| {
@@ -117,18 +118,11 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
                         let sub_detector = match workspace.sub_detectors.entry(entry_key) {
                             Entry::Occupied(entry) => {
                                 let sub_detector = entry.into_mut();
-                                let manifold = old_manifolds[sub_detector.manifold_id].take();
-                                sub_detector.manifold_id = manifolds.len();
+                                sub_detector.manifold_id = order.reuse(manifolds, sub_detector.manifold_id);
                                 sub_detector.timestamp = new_timestamp;
-                                manifolds.push(manifold);
                                 sub_detector
                             }
                             Entry::Vacant(entry) => {
-                                let sub_detector = SubDetector {
-                                    manifold_id: manifolds.len(),
-                                    timestamp: new_timestamp,
-                                };
-
                                 let mut manifold = ContactManifold::new();
 
                                 if flipped {
@@ -143,8 +137,10 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
                                     manifold.set_subshape_pos2(part_pos2.copied());
                                 };
 
-                                manifolds.push(manifold);
-                                entry.insert(sub_detector)
+                                entry.insert(SubDetector {
+                                    manifold_id: order.insert(manifolds, manifold),
+                                    timestamp: new_timestamp,
+                                })
                             }
                         };
 
@@ -188,6 +184,7 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
         leaf_fn1(leaf_id);
     }
 
+    order.finish(manifolds);
     workspace
         .sub_detectors
         .retain(|_, detector| detector.timestamp == new_timestamp)

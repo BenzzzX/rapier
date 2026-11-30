@@ -1,3 +1,4 @@
+use super::contact_manifold::ManifoldOrder;
 use crate::bounding_volume::{Aabb, BoundingVolume};
 use crate::math::{Pose, Real, Vector};
 use crate::query::details::{
@@ -11,6 +12,7 @@ use crate::shape::{CompositeShape, Cuboid, Shape, SupportMap, VoxelType, Voxels}
 use crate::utils::hashmap::Entry;
 use crate::utils::PoseOpt;
 use alloc::{boxed::Box, vec::Vec};
+use arrayvec::ArrayVec;
 
 impl WorkspaceData for VoxelsShapeContactManifoldsWorkspace<3> {
     fn as_typed_workspace_data(&self) -> TypedWorkspaceData<'_> {
@@ -74,8 +76,7 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     let new_timestamp = !workspace.timestamp;
     workspace.timestamp = new_timestamp;
 
-    // TODO: avoid reallocating the new `manifolds` vec at each step.
-    let mut old_manifolds = core::mem::take(manifolds);
+    let mut order = ManifoldOrder::new();
     let bvh2 = shape2.bvh();
     let deformable = shape2.is_deformable();
 
@@ -90,19 +91,22 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     };
 
     if let Some(intersection_aabb1) = aabb1.intersection(&aabb2_1) {
-        for vox1 in voxels1.voxels_intersecting_local_aabb(&intersection_aabb1) {
-            let vox_type1 = vox1.state.voxel_type();
-
-            // TODO: would be nice to have a strategy to handle interior voxels for depenetration.
-            if vox_type1 == VoxelType::Empty || vox_type1 == VoxelType::Interior {
-                continue;
+        let mut surface = voxels1.voxels_intersecting_local_aabb(&intersection_aabb1)
+            .filter(|v| !matches!(v.state.voxel_type(), VoxelType::Empty | VoxelType::Interior))
+            .map(|v| (CanonicalVoxelShape::from_voxel(voxels1, &v), v))
+            .peekable();
+        let mut centers = ArrayVec::<Vector, 16>::new();
+        while let Some((canon1, vox1)) = surface.next() {
+            // Consecutive voxels with the same expanded faces query the same leaves.
+            // Keep their individual centers: even on one plane there can be gaps.
+            centers.clear();
+            centers.push(vox1.center);
+            while !centers.is_full() {
+                let Some((_, next)) = surface.next_if(|(canon, next)| {
+                    canon.range == canon1.range && next.state.free_faces() == vox1.state.free_faces()
+                }) else { break };
+                centers.push(next.center);
             }
-
-            // PERF: could we avoid repeated BVH traversals involving the same canonical shape?
-            //       The issue is that we need to figure out what contact manifolds are associated
-            //       to that canonical shape so we can update the included contact bitmask (and
-            //       one way of figuring this out is to re-traverse the bvh).
-            let canon1 = CanonicalVoxelShape::from_voxel(voxels1, &vox1);
             let (canonical_center1, canonical_shape1) = canon1.cuboid(voxels1, &vox1, domain2_1);
             let canonical_pose12 = Pose::from_translation(-canonical_center1) * pos12;
 
@@ -117,39 +121,35 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                             let sub_detector = entry.into_mut();
 
                             if sub_detector.timestamp != new_timestamp {
-                                let manifold = old_manifolds[sub_detector.manifold_id].take();
                                 *sub_detector = VoxelsShapeSubDetector {
-                                    manifold_id: manifolds.len(),
+                                    manifold_id: order.reuse(manifolds, sub_detector.manifold_id),
                                     timestamp: new_timestamp,
                                     selected_contacts: 0,
                                 };
 
-                                manifolds.push(manifold);
                                 (sub_detector, false)
                             } else {
                                 (sub_detector, true)
                             }
                         }
                         Entry::Vacant(entry) => {
-                            let sub_detector = VoxelsShapeSubDetector {
-                                manifold_id: manifolds.len(),
-                                selected_contacts: 0,
-                                timestamp: new_timestamp,
-                            };
-
                             let vox_id = vox1.linear_id.flat_id() as u32;
                             let (id1, id2) = if flipped {
                                 (leaf2, vox_id)
                             } else {
                                 (vox_id, leaf2)
                             };
-                            manifolds.push(ContactManifold::with_data(
+                            let id = order.insert(manifolds, ContactManifold::with_data(
                                 id1,
                                 id2,
                                 ManifoldData::default(),
                             ));
 
-                            (entry.insert(sub_detector), false)
+                            (entry.insert(VoxelsShapeSubDetector {
+                                manifold_id: id,
+                                selected_contacts: 0,
+                                timestamp: new_timestamp,
+                            }), false)
                         }
                     };
 
@@ -157,6 +157,12 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                  * Update the contact manifold if needed.
                  */
                 let manifold = &mut manifolds[sub_detector.manifold_id];
+
+                // Repeated voxels can reference the same canonical manifold. Once
+                // every point is selected, further visits cannot change its mask.
+                if manifold_updated && sub_detector.selected_contacts.count_ones() as usize == manifold.points.len() {
+                    return;
+                }
 
                 shape2.map_part_at(leaf2, &mut |part_pos2, part_shape2, _| {
                     let relative_pos12 = part_pos2.prepend_to(&canonical_pose12);
@@ -238,34 +244,31 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
                     };
 
                     for (i, pt) in manifold.points.iter().enumerate() {
-                        if pt.dist < 0.0 {
-                            // If this is a penetration, double-check that we are not hitting the
-                            // interior of the infinitely expanded canonical shape by checking if
-                            // the opposite normal had led to a better vector.
-                            let cuboid1 = Cuboid::new(radius1);
-                            let sp1 = cuboid1.local_support_point(-penetration_dir1) + vox1.center;
-                            let sm2 = part_shape2
-                                .as_support_map()
-                                .expect("Unsupported collision pair.");
-                            let sp2 = sm2.support_point(&relative_pos12, penetration_dir1)
-                                + canonical_center1;
-                            let test_dist = (sp2 - sp1).dot(-penetration_dir1);
-                            let keep = test_dist < pt.dist;
-
-                            if !keep {
-                                // We don’t want to keep this point as it is an incorrect penetration
-                                // caused by the canonical shape expansion.
-                                continue;
-                            }
+                        if sub_detector.selected_contacts & (1 << i) != 0 {
+                            continue;
                         }
-
-                        let pt_in_voxel_space = if flipped {
-                            manifold.subshape_pos2().transform_point(pt.local_p2) - vox1.center
+                        let point = if flipped {
+                            manifold.subshape_pos2().transform_point(pt.local_p2)
                         } else {
-                            manifold.subshape_pos1().transform_point(pt.local_p1) - vox1.center
+                            manifold.subshape_pos1().transform_point(pt.local_p1)
                         };
-                        sub_detector.selected_contacts |=
-                            (test_voxel.contains_local_point(pt_in_voxel_space) as u32) << i;
+                        // Reject a penetration through the interior of the expanded cuboid.
+                        // Both the distance and the containment test must pass on the same voxel.
+                        let support = (pt.dist < 0.0).then(|| {
+                            let local = Cuboid::new(radius1).local_support_point(-penetration_dir1);
+                            let opposite = part_shape2.as_support_map().expect("Unsupported collision pair.")
+                                .support_point(&relative_pos12, penetration_dir1) + canonical_center1;
+                            (local, opposite)
+                        });
+                        let selected = centers.iter().any(|&center| {
+                            test_voxel.contains_local_point(point - center)
+                                && support.is_none_or(|(local, opposite)| {
+                                    (opposite - (local + center)).dot(-penetration_dir1) < pt.dist
+                                })
+                        });
+                        if selected {
+                            sub_detector.selected_contacts |= 1 << i;
+                        }
                     }
                 });
             };
@@ -279,6 +282,7 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
         }
     }
 
+    order.finish(manifolds);
     // Remove contacts marked as ignored.
     for sub_detector in workspace.sub_detectors.values() {
         if sub_detector.timestamp == new_timestamp {

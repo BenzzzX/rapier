@@ -3,6 +3,44 @@ use crate::shape::PackedFeatureId;
 #[cfg(feature = "dim3")]
 use alloc::vec::Vec;
 
+/// Keeps the prefix of persistent manifolds that is visited in its previous order.
+/// At the first insertion or reordering, detach only the unvisited suffix. Cached
+/// manifolds (including their warm starts and subshape poses) then move out of it.
+pub(super) struct ManifoldOrder<T> {
+    written: usize,
+    tail: Option<(usize, alloc::vec::Vec<T>)>,
+}
+
+impl<T: Default> ManifoldOrder<T> {
+    pub(super) fn new() -> Self {
+        Self { written: 0, tail: None }
+    }
+
+    pub(super) fn reuse(&mut self, manifolds: &mut alloc::vec::Vec<T>, old: usize) -> usize {
+        let index = self.written;
+        if self.tail.is_some() || old != index {
+            let (start, tail) = self.tail.get_or_insert_with(|| (index, manifolds.split_off(index)));
+            manifolds.push(core::mem::take(&mut tail[old - *start]));
+        }
+        self.written += 1;
+        index
+    }
+
+    pub(super) fn insert(&mut self, manifolds: &mut alloc::vec::Vec<T>, value: T) -> usize {
+        let index = self.written;
+        if index < manifolds.len() {
+            self.tail = Some((index, manifolds.split_off(index)));
+        }
+        manifolds.push(value);
+        self.written += 1;
+        index
+    }
+
+    pub(super) fn finish(self, manifolds: &mut alloc::vec::Vec<T>) {
+        manifolds.truncate(self.written);
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[cfg_attr(

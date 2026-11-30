@@ -158,12 +158,18 @@ impl StressWorkspace {
         context: &StressContext2D,
         inputs: &[StressInput],
     ) -> StressSolveReport {
-        let mut sorted_inputs = inputs.to_vec();
-        sorted_inputs.sort_by_key(|input| input.order_key);
+        let mut reordered;
+        let sorted_inputs = if inputs.is_sorted_by_key(|input| input.order_key) {
+            inputs
+        } else {
+            reordered = inputs.to_vec();
+            reordered.sort_by_key(|input| input.order_key);
+            &reordered
+        };
 
         let mut first_key_by_actor: BTreeMap<FxActorId, DeterministicOrderKey> = BTreeMap::new();
         let mut source_by_actor: BTreeMap<FxActorId, DamageSource> = BTreeMap::new();
-        for input in &sorted_inputs {
+        for input in sorted_inputs {
             first_key_by_actor
                 .entry(input.actor)
                 .and_modify(|key| *key = (*key).min(input.order_key))
@@ -234,7 +240,7 @@ impl StressWorkspace {
             && settings.impact_inertial_stiffness > 0.0
             && context.load_baseline.is_some();
 
-        let mut solved = solve_family_system(settings, family, context, &sorted_inputs, &mut profile);
+        let mut solved = solve_family_system(settings, family, context, sorted_inputs, &mut profile);
 
         if !incremental_dynamic_impact {
             if let Some(baseline) = &context.load_baseline {
@@ -524,11 +530,30 @@ fn solve_family_system(
     inputs: &[StressInput],
     profile: &mut StressProfile,
 ) -> SolvedSystem {
-    let mut context_by_id = BTreeMap::<SupportNodeId, StressNodeContext2D>::new();
-    for &node in &context.nodes {
-        if family.node_owner(node.node).is_some() && valid_vec2(node.position) {
-            context_by_id.insert(node.node, node);
+    let asset = family.asset();
+    let mut context_by_node = vec![None; asset.support_nodes().len()];
+    for (index, node) in context.nodes.iter().enumerate() {
+        if !valid_vec2(node.position) || family.node_owner(node.node).is_none() {
+            continue;
         }
+        // Runtime contexts follow asset order. External callers may supply
+        // sparse, reordered or duplicate entries; the last valid entry wins.
+        let slot = if asset.support_nodes().get(index).is_some_and(|n| n.id == node.node) {
+            index
+        } else if let Some(slot) = asset.node_index(node.node) {
+            slot
+        } else {
+            continue;
+        };
+        context_by_node[slot] = Some(node);
+    }
+    if asset.internal_bonds().is_empty() && family.external_bonds.is_empty()
+        && family.dynamic_structural_bonds.is_empty()
+    {
+        return SolvedSystem {
+            topology_signature: compute_topology_signature(&[], &context_by_node),
+            edges: Vec::new(),
+        };
     }
 
     let mut has_external_anchor = BTreeSet::new();
@@ -538,16 +563,14 @@ fn solve_family_system(
         }
     }
 
-    let asset = family.asset();
     let voxel_size = asset.voxel_size();
-    let mut node_idx_by_id = BTreeMap::<SupportNodeId, usize>::new();
     let mut nodes = Vec::<SolverNode>::new();
 
     for (asset_node_idx, node_desc) in asset.support_nodes().iter().enumerate() {
         let Some(actor) = family.node_owner(node_desc.id) else {
             continue;
         };
-        let Some(ctx) = context_by_id.get(&node_desc.id).copied() else {
+        let Some(ctx) = context_by_node[asset_node_idx] else {
             continue;
         };
         let mass = ctx.mass.max(1e-4);
@@ -560,8 +583,6 @@ fn solve_family_system(
         let inertia = (mass * voxel_size * voxel_size * (live_voxels / 6.0).max(1.0 / 6.0)).max(1e-4);
         let pinned = ctx.fixed && !has_external_anchor.contains(&node_desc.id);
         let cluster = asset.coarse_cluster_of_node_index(asset_node_idx);
-        let idx = nodes.len();
-        node_idx_by_id.insert(node_desc.id, idx);
         nodes.push(SolverNode {
             id: node_desc.id,
             actor,
@@ -580,7 +601,7 @@ fn solve_family_system(
 
     let mut is_impact_node = vec![false; nodes.len()];
     for input in inputs {
-        if let Some(&idx) = node_idx_by_id.get(&input.node) {
+        if let Ok(idx) = nodes.binary_search_by_key(&input.node, |n| n.id) {
             if valid_vec2(input.force) {
                 nodes[idx].force += input.force;
             }
@@ -590,8 +611,8 @@ fn solve_family_system(
         }
     }
 
-    let mut edges = build_solver_edges(family, asset, &node_idx_by_id, &nodes, profile);
-    let topology_signature = compute_topology_signature(&edges, &context_by_id);
+    let mut edges = build_solver_edges(family, asset, &nodes, profile);
+    let topology_signature = compute_topology_signature(&edges, &context_by_node);
 
     for (ei, e) in edges.iter().enumerate() {
         nodes[e.node_a_idx].edge_indices.push(ei);
@@ -1096,15 +1117,8 @@ fn make_bond_fibers(
 }
 
 fn asset_support_node_center(asset: &FxAsset, node_id: SupportNodeId) -> Option<Vec2> {
-    let node = asset.node(node_id)?;
-    if node.voxels.is_empty() {
-        return None;
-    }
-    let sum = node
-        .voxels
-        .iter()
-        .fold(Vec2::ZERO, |acc, v| acc + v.center(asset.voxel_size()));
-    Some(sum * (1.0 / node.voxels.len() as f32))
+    let index = asset.node_index(node_id)?;
+    (!asset.support_nodes()[index].voxels.is_empty()).then(|| asset.node_rest_centers[index])
 }
 
 fn rotate_authored_axes(
@@ -1132,7 +1146,6 @@ fn rotate_authored_axes(
 fn build_solver_edges(
     family: &FxFamily,
     asset: &FxAsset,
-    node_idx_by_id: &BTreeMap<SupportNodeId, usize>,
     nodes: &[SolverNode],
     profile: &mut StressProfile,
 ) -> Vec<SolverEdge> {
@@ -1147,10 +1160,10 @@ fn build_solver_edges(
         if state.is_broken() {
             continue;
         }
-        let Some(&ia) = node_idx_by_id.get(&bond.node_a) else {
+        let Ok(ia) = nodes.binary_search_by_key(&bond.node_a, |n| n.id) else {
             continue;
         };
-        let Some(&ib) = node_idx_by_id.get(&bond.node_b) else {
+        let Ok(ib) = nodes.binary_search_by_key(&bond.node_b, |n| n.id) else {
             continue;
         };
         profile.internal_bonds_tested += 1;
@@ -1202,7 +1215,7 @@ fn build_solver_edges(
         if bond.runtime.is_broken() {
             continue;
         }
-        let Some(&ia) = node_idx_by_id.get(&bond.node) else {
+        let Ok(ia) = nodes.binary_search_by_key(&bond.node, |n| n.id) else {
             continue;
         };
         profile.external_bonds_tested += 1;
@@ -1243,10 +1256,10 @@ fn build_solver_edges(
         if bond.policy != DynamicConnectionPolicy::GraphOnly || bond.runtime.is_broken() {
             continue;
         }
-        let Some(&ia) = node_idx_by_id.get(&bond.node_a) else {
+        let Ok(ia) = nodes.binary_search_by_key(&bond.node_a, |n| n.id) else {
             continue;
         };
-        let Some(&ib) = node_idx_by_id.get(&bond.node_b) else {
+        let Ok(ib) = nodes.binary_search_by_key(&bond.node_b, |n| n.id) else {
             continue;
         };
         profile.dynamic_structural_bonds_tested += 1;
@@ -1293,13 +1306,6 @@ fn partition_solver_components(
     nodes: &[SolverNode],
     edges: &[SolverEdge],
 ) -> (Vec<Vec<usize>>, Vec<usize>) {
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for e in edges {
-        if let Some(ib) = e.node_b_idx {
-            adj[e.node_a_idx].push(ib);
-            adj[ib].push(e.node_a_idx);
-        }
-    }
     let mut comp_of_node = vec![usize::MAX; nodes.len()];
     let mut components = Vec::new();
     let mut stack = Vec::new();
@@ -1314,7 +1320,10 @@ fn partition_solver_components(
         let mut comp = Vec::new();
         while let Some(u) = stack.pop() {
             comp.push(u);
-            for &v in &adj[u] {
+            for &index in &nodes[u].edge_indices {
+                let edge = &edges[index];
+                let Some(b) = edge.node_b_idx else { continue };
+                let v = if u == edge.node_a_idx { b } else { edge.node_a_idx };
                 if comp_of_node[v] == usize::MAX {
                     comp_of_node[v] = cid;
                     stack.push(v);
@@ -1342,7 +1351,7 @@ fn stress_baseline_target(edge_target: StressEdgeTarget) -> StressBaselineTarget
 
 fn compute_topology_signature(
     edges: &[SolverEdge],
-    node_context_by_id: &BTreeMap<SupportNodeId, StressNodeContext2D>,
+    context_by_node: &[Option<&StressNodeContext2D>],
 ) -> u64 {
     let mut hasher = super::Fnva64::default();
     hasher.write_u32(edges.len() as u32);
@@ -1368,8 +1377,8 @@ fn compute_topology_signature(
             }
         }
     }
-    hasher.write_u32(node_context_by_id.len() as u32);
-    for node in node_context_by_id.values() {
+    hasher.write_u32(context_by_node.iter().flatten().count() as u32);
+    for node in context_by_node.iter().flatten() {
         hasher.write_u32(node.node.0);
         hasher.write_f32(node.mass);
         hasher.write_u32(u32::from(node.fixed));

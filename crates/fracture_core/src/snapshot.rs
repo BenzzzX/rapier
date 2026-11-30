@@ -323,6 +323,7 @@ pub(crate) fn read_asset_payload(reader: &mut Reader<'_>) -> Result<FxAsset, FxC
         node_bond_offsets: Vec::new(),
         node_bond_ids: Vec::new(),
         coarse_cluster_of_node: Vec::new(),
+        node_rest_centers: Vec::new(),
     };
     asset.rebuild_caches();
     asset.validate()?;
