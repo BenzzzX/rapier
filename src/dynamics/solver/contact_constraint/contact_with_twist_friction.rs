@@ -447,7 +447,10 @@ impl ContactWithTwistFrictionBuilder<SimdReal> {
         let inv_dt = SimdReal::splat(params.inv_dt());
         let erp_inv_dt =
             SimdReal::splat(dyn_erp) + is_static * SimdReal::splat(static_erp - dyn_erp);
-        let max_corrective_velocity = SimdReal::splat(params.max_corrective_velocity());
+        let dyn_max_corr = params.max_corrective_velocity();
+        let static_max_corr = params.static_max_corrective_velocity();
+        let max_corrective_velocity = SimdReal::splat(dyn_max_corr)
+            + is_static * SimdReal::splat(static_max_corr - dyn_max_corr);
         let warmstart_coeff = SimdReal::splat(params.warmstart_coefficient);
 
         // Only the transform part of the poses is needed here: this gather does

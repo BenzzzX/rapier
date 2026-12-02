@@ -414,6 +414,11 @@ impl GenericContactConstraintBuilder {
         } else {
             &params.contact_softness
         };
+        let max_corr = if side1_static || side2_static {
+            params.static_max_corrective_velocity()
+        } else {
+            params.max_corrective_velocity()
+        };
         let cfm_factor = softness.cfm_factor(params.dt);
         let inv_dt = params.inv_dt();
         let erp_inv_dt = softness.erp_inv_dt(params.dt);
@@ -481,7 +486,7 @@ impl GenericContactConstraintBuilder {
                 let rhs_bias = if yielded {
                     0.0
                 } else {
-                    (erp_inv_dt * dist).clamp(-params.max_corrective_velocity(), 0.0)
+                    (erp_inv_dt * dist).clamp(-max_corr, 0.0)
                 };
                 let new_rhs = rhs_wo_bias + rhs_bias;
 

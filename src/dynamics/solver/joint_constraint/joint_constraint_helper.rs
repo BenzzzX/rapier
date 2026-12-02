@@ -532,7 +532,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
         // Like the contact solver, cap the bias so a deep limit violation recovers over a
         // few steps instead of catapulting the bodies (the erp gain is ~1/dt and the wrapped
         // angular error can approach π).
-        let max_bias = N::splat(_params.max_corrective_velocity());
+        let max_bias = N::splat(_params.max_angular_corrective_velocity());
         let rhs_bias = (((ang - ang_limits[1]).simd_max(zero)
             - (ang_limits[0] - ang).simd_max(zero))
             * erp_inv_dt)
@@ -759,7 +759,7 @@ impl JointConstraintHelper<Real> {
         let rhs_wo_bias = 0.0;
 
         // See `limit_angular`: the bias is capped so deep violations don't catapult.
-        let max_bias = _params.max_corrective_velocity();
+        let max_bias = _params.max_angular_corrective_velocity();
         let rhs_bias = (((angle - limits[1]).max(0.0) - (limits[0] - angle).max(0.0)) * erp_inv_dt)
             .clamp(-max_bias, max_bias);
 

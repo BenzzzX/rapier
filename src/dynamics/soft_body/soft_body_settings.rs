@@ -33,6 +33,9 @@ pub struct SoftBodiesSettings {
     /// bodies that select it.
     #[cfg(feature = "fem")]
     pub fem: SoftFemParameters,
+    /// Optional cap on corrective velocity for soft-body contacts, elements, and overlap
+    /// constraints (default: `None`, falling back to `IntegrationParameters::max_corrective_velocity()`).
+    pub max_corrective_velocity: Option<Real>,
 }
 
 impl Default for SoftBodiesSettings {
@@ -44,6 +47,7 @@ impl Default for SoftBodiesSettings {
             contact_stiffening: 4.0,
             #[cfg(feature = "fem")]
             fem: SoftFemParameters::default(),
+            max_corrective_velocity: None,
         }
     }
 }

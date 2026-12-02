@@ -144,7 +144,7 @@ impl StagedIslandSolver {
                 group_of_slot,
                 group_dt,
                 base_params.dt,
-                params.max_corrective_velocity(),
+                params.soft_body_max_corrective_velocity(),
                 bodies,
                 soft_bodies,
             );

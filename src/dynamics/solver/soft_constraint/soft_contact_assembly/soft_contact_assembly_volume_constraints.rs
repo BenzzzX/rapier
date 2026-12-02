@@ -180,7 +180,7 @@ pub(super) fn emit_volume_bins(
                 warm_impulses,
                 warm_rigid,
                 max_bias_velocity: if hard {
-                    params.max_corrective_velocity()
+                    params.soft_body_max_corrective_velocity()
                 } else {
                     recovery.overlap_constraint_pace * material_pace(params)
                 },

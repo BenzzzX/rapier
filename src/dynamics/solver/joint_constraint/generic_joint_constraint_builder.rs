@@ -718,7 +718,7 @@ impl JointConstraintHelper<Real> {
 
         let erp_inv_dt = softness.erp_inv_dt(params.dt);
         // See `limit_angular`: the bias is capped so deep violations don't catapult.
-        let max_bias = params.max_corrective_velocity();
+        let max_bias = params.max_angular_corrective_velocity();
         let rhs_bias = (((ang - ang_limits[1]).max(0.0) - (ang_limits[0] - ang).max(0.0))
             * erp_inv_dt)
             .clamp(-max_bias, max_bias);

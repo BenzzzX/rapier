@@ -438,7 +438,7 @@ impl SoftContact {
                 self.rhs_tangent[j] = self.tangent_velocity.gdot(self.tangents[j]);
             }
         } else {
-            let max_corrective_velocity = params.max_corrective_velocity().min(self.max_bias);
+            let max_corrective_velocity = params.soft_body_max_corrective_velocity().min(self.max_bias);
             let bias = (dist * self.erp_inv_dt).clamp(-max_corrective_velocity, 0.0);
             self.rhs_normal = rhs_wo_bias + bias;
             self.cfm_normal = if dist <= 0.0 { self.cfm_factor } else { 1.0 };

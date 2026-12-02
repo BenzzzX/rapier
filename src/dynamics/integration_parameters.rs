@@ -270,6 +270,16 @@ pub struct IntegrationParameters {
     /// Capping this recovery velocity keeps deep penetrations from being resolved explosively.
     /// This value is implicitly scaled by [`IntegrationParameters::length_unit`].
     pub normalized_max_corrective_velocity: Real,
+    /// Optional cap on angular joint limit corrective velocity in rad/s (default: `None`,
+    /// which falls back to [`Self::max_corrective_velocity`]).
+    ///
+    /// Angular joint errors are measured in radians and do not scale with [`Self::length_unit`].
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub max_angular_corrective_velocity: Option<Real>,
+    /// Optional cap on linear corrective velocity when one side is fixed or kinematic
+    /// (default: `None`, which falls back to [`Self::max_corrective_velocity`]).
+    #[cfg_attr(feature = "serde-serialize", serde(default))]
+    pub static_max_corrective_velocity: Option<Real>,
     /// The maximal distance separating two objects that will generate predictive contacts (default: `0.02`).
     ///
     /// This value is implicitly scaled by [`IntegrationParameters::length_unit`].
@@ -377,6 +387,35 @@ impl IntegrationParameters {
         }
     }
 
+    /// Maximum speed at which soft-body constraint errors are pushed out.
+    ///
+    /// Defaults to [`Self::max_corrective_velocity`] unless overridden via
+    /// [`SoftBodiesSettings::max_corrective_velocity`].
+    #[cfg(feature = "alloc")]
+    pub fn soft_body_max_corrective_velocity(&self) -> Real {
+        self.soft_bodies
+            .max_corrective_velocity
+            .unwrap_or_else(|| self.max_corrective_velocity())
+    }
+
+    /// Maximum angular speed (rad/s) at which angular joint limit violations are pushed out.
+    ///
+    /// Defaults to [`Self::max_corrective_velocity`] unless overridden via
+    /// [`Self::max_angular_corrective_velocity`].
+    pub fn max_angular_corrective_velocity(&self) -> Real {
+        self.max_angular_corrective_velocity
+            .unwrap_or_else(|| self.max_corrective_velocity())
+    }
+
+    /// Maximum speed at which penetration against a fixed or kinematic body is pushed out.
+    ///
+    /// Defaults to [`Self::max_corrective_velocity`] unless overridden via
+    /// [`Self::static_max_corrective_velocity`].
+    pub fn static_max_corrective_velocity(&self) -> Real {
+        self.static_max_corrective_velocity
+            .unwrap_or_else(|| self.max_corrective_velocity())
+    }
+
     /// The maximal distance separating two objects that will generate predictive contacts
     /// (default: `0.02` multiplied by [`Self::length_unit`]).
     pub fn prediction_distance(&self) -> Real {
@@ -416,6 +455,8 @@ impl Default for IntegrationParameters {
             num_solver_iterations: 4,
             normalized_allowed_linear_error: 0.005,
             normalized_max_corrective_velocity: 3.0,
+            max_angular_corrective_velocity: None,
+            static_max_corrective_velocity: None,
             // Four times the linear slop. A larger speculative
             // margin generates contacts earlier, which (together with oriented/one-sided static
             // geometry) keeps fast/piled bodies from tunneling through thin walls.
