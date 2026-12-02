@@ -2,9 +2,11 @@ use crate::bounding_volume::{Aabb, BoundingVolume};
 use crate::math::{IVector, IVectorExt, Int, Pose, Real, Vector, VectorExt, DIM};
 use crate::query::{
     ContactManifold, ContactManifoldsWorkspace, PersistentQueryDispatcher, PointQuery,
-    TypedWorkspaceData, WorkspaceData,
+    TrackedContact, TypedWorkspaceData, WorkspaceData,
 };
-use crate::shape::{AxisMask, Cuboid, Shape, SupportMap, VoxelData, VoxelType, Voxels};
+use crate::shape::{
+    AxisMask, Cuboid, PackedFeatureId, Shape, SupportMap, VoxelData, VoxelType, Voxels,
+};
 use crate::utils::hashmap::{Entry, HashMap};
 use crate::utils::PoseOpt;
 use alloc::{boxed::Box, vec::Vec};
@@ -140,18 +142,32 @@ pub fn contact_manifolds_voxels_shape<ManifoldData, ContactData>(
     let aabb1 = voxels1.local_aabb();
     // Loosen by `prediction` (like the trimesh/heightfield/compound manifold generators do)
     // so that speculative contacts within the prediction distance are generated too.
-    let aabb2_1 = shape2.compute_aabb(pos12).loosened(prediction);
+    let tight_aabb2_1 = shape2.compute_aabb(pos12);
+    let tight_center2_1 = tight_aabb2_1.center();
+    let tight_half2_1 = tight_aabb2_1.half_extents();
+    let aabb2_1 = tight_aabb2_1.loosened(prediction);
     let domain2_1 = Aabb {
         mins: aabb2_1.mins - radius1 * 10.0,
         maxs: aabb2_1.maxs + radius1 * 10.0,
     };
 
+    let mut best_interior: Option<(VoxelData, Real)> = None;
+
     if let Some(intersection_aabb1) = aabb1.intersection(&aabb2_1) {
         for vox1 in voxels1.voxels_intersecting_local_aabb(&intersection_aabb1) {
             let vox_type1 = vox1.state.voxel_type();
 
-            // TODO: would be nice to have a strategy to handle interior voxels for depenetration.
-            if vox_type1 == VoxelType::Empty || vox_type1 == VoxelType::Interior {
+            if vox_type1 == VoxelType::Empty {
+                continue;
+            }
+            if vox_type1 == VoxelType::Interior {
+                update_best_interior_voxel(
+                    &mut best_interior,
+                    &vox1,
+                    tight_center2_1,
+                    tight_half2_1,
+                    radius1,
+                );
                 continue;
             }
 
@@ -325,6 +341,189 @@ pub fn contact_manifolds_voxels_shape<ManifoldData, ContactData>(
     workspace
         .sub_detectors
         .retain(|_, detector| detector.timestamp == new_timestamp);
+
+    let has_surface_contact = manifolds.iter().any(|m| !m.points.is_empty());
+    if !has_surface_contact {
+        if let Some((interior_vox, _)) = best_interior {
+            if let Some(sm2) = shape2.as_support_map() {
+                push_interior_voxel_escape_manifold(
+                    voxels1,
+                    pos12,
+                    &interior_vox,
+                    flipped,
+                    |dir_in_1| Some((sm2.support_point(pos12, dir_in_1), 0u32)),
+                    manifolds,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn update_best_interior_voxel(
+    best: &mut Option<(VoxelData, Real)>,
+    vox: &VoxelData,
+    tight_center2_1: Vector,
+    tight_half2_1: Vector,
+    radius1: Vector,
+) {
+    let delta = vox.center - tight_center2_1;
+    let overlaps = delta.x.abs() <= tight_half2_1.x + radius1.x
+        && delta.y.abs() <= tight_half2_1.y + radius1.y;
+    #[cfg(feature = "dim3")]
+    let overlaps = overlaps && delta.z.abs() <= tight_half2_1.z + radius1.z;
+    if !overlaps {
+        return;
+    }
+    let dist_sq = delta.length_squared();
+    if best.is_none_or(|(_, best_d2)| dist_sq < best_d2) {
+        *best = Some((*vox, dist_sq));
+    }
+}
+
+pub(crate) fn push_interior_voxel_escape_manifold<ManifoldData, ContactData>(
+    voxels1: &Voxels,
+    pos12: &Pose,
+    interior_vox: &VoxelData,
+    flipped: bool,
+    mut find_support_in_1: impl FnMut(Vector) -> Option<(Vector, u32)>,
+    manifolds: &mut Vec<ContactManifold<ManifoldData, ContactData>>,
+) where
+    ManifoldData: Default + Clone,
+    ContactData: Default + Copy,
+{
+    const MAX_INTERIOR_ESCAPE_STEPS: usize = 64;
+
+    #[cfg(feature = "dim2")]
+    let dirs: [(IVector, Vector, AxisMask); 4] = [
+        (IVector::new(-1, 0), Vector::new(-1.0, 0.0), AxisMask::X_NEG),
+        (IVector::new(1, 0), Vector::new(1.0, 0.0), AxisMask::X_POS),
+        (IVector::new(0, -1), Vector::new(0.0, -1.0), AxisMask::Y_NEG),
+        (IVector::new(0, 1), Vector::new(0.0, 1.0), AxisMask::Y_POS),
+    ];
+    #[cfg(feature = "dim3")]
+    let dirs: [(IVector, Vector, AxisMask); 6] = [
+        (IVector::new(-1, 0, 0), Vector::new(-1.0, 0.0, 0.0), AxisMask::X_NEG),
+        (IVector::new(1, 0, 0), Vector::new(1.0, 0.0, 0.0), AxisMask::X_POS),
+        (IVector::new(0, -1, 0), Vector::new(0.0, -1.0, 0.0), AxisMask::Y_NEG),
+        (IVector::new(0, 1, 0), Vector::new(0.0, 1.0, 0.0), AxisMask::Y_POS),
+        (IVector::new(0, 0, -1), Vector::new(0.0, 0.0, -1.0), AxisMask::Z_NEG),
+        (IVector::new(0, 0, 1), Vector::new(0.0, 0.0, 1.0), AxisMask::Z_POS),
+    ];
+
+    let start = interior_vox.grid_coords;
+    let mut best_primary: Option<(usize, Vector, IVector)> = None;
+    let mut best_fallback: Option<(usize, Vector, IVector)> = None;
+
+    for &(grid_dir, unit_dir, axis_mask) in &dirs {
+        for step in 1..=MAX_INTERIOR_ESCAPE_STEPS {
+            let prev_coord = start + grid_dir * (step as Int - 1);
+            let next_coord = start + grid_dir * (step as Int);
+            if let Some(prev_state) = voxels1.voxel_state(prev_coord) {
+                if !prev_state.is_empty() && prev_state.free_faces().contains(axis_mask) {
+                    if best_primary.is_none_or(|(s, _, _)| step < s) {
+                        best_primary = Some((step, unit_dir, prev_coord));
+                    }
+                    break;
+                }
+            }
+            match voxels1.voxel_state(next_coord) {
+                None => {
+                    if best_fallback.is_none_or(|(s, _, _)| step < s) {
+                        best_fallback = Some((step, unit_dir, prev_coord));
+                    }
+                    break;
+                }
+                Some(next_state) if next_state.is_empty() => {
+                    if best_primary.is_none_or(|(s, _, _)| step < s) {
+                        best_primary = Some((step, unit_dir, prev_coord));
+                    }
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let Some((_, escape_dir, boundary_coord)) = best_primary.or(best_fallback) else {
+        return;
+    };
+
+    let radius1 = voxels1.voxel_size() / 2.0;
+    let escape_plane_pt = voxels1.voxel_center(boundary_coord) + escape_dir * radius1;
+
+    #[cfg(feature = "dim2")]
+    let support_dirs: [Vector; 2] = {
+        let tangent = Vector::new(-escape_dir.y, escape_dir.x);
+        let d_pos = (-escape_dir + tangent * 1.0e-3).normalize();
+        let d_neg = (-escape_dir - tangent * 1.0e-3).normalize();
+        [d_pos, d_neg]
+    };
+    #[cfg(feature = "dim3")]
+    let support_dirs: [Vector; 1] = [-escape_dir];
+
+    let mut chosen_pts: Vec<(Vector, Real, u32)> = Vec::new();
+    for &query_dir in &support_dirs {
+        let Some((deepest_in_1, leaf2)) = find_support_in_1(query_dir) else {
+            continue;
+        };
+        let dist = (deepest_in_1 - escape_plane_pt).dot(escape_dir);
+        if dist < 0.0
+            && chosen_pts
+                .iter()
+                .all(|(existing, _, _)| (*existing - deepest_in_1).length_squared() > 1.0e-4)
+        {
+            chosen_pts.push((deepest_in_1, dist, leaf2));
+        }
+    }
+
+    if chosen_pts.is_empty() {
+        return;
+    }
+
+    let boundary_id = voxels1
+        .linear_index(boundary_coord)
+        .map(|vid| vid.flat_id() as u32)
+        .unwrap_or_else(|| interior_vox.linear_id.flat_id() as u32);
+    let primary_leaf2 = chosen_pts
+        .iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|x| x.2)
+        .unwrap_or(0);
+    let (id1, id2) = if flipped {
+        (primary_leaf2, boundary_id)
+    } else {
+        (boundary_id, primary_leaf2)
+    };
+    let mut manifold = ContactManifold::with_data(id1, id2, ManifoldData::default());
+    let n2_in_2 = pos12.rotation.inverse() * (-escape_dir);
+    if flipped {
+        manifold.local_n1 = n2_in_2;
+        manifold.local_n2 = escape_dir;
+    } else {
+        manifold.local_n1 = escape_dir;
+        manifold.local_n2 = n2_in_2;
+    }
+
+    for (deepest_in_1, dist, _) in chosen_pts {
+        let p1_in_1 = deepest_in_1 - escape_dir * dist;
+        let p2_in_2 = pos12.inverse_transform_point(deepest_in_1);
+        let (lp1, lp2) = if flipped {
+            (p2_in_2, p1_in_1)
+        } else {
+            (p1_in_1, p2_in_2)
+        };
+        manifold.points.push(TrackedContact::new(
+            lp1,
+            lp2,
+            PackedFeatureId::UNKNOWN,
+            PackedFeatureId::UNKNOWN,
+            dist,
+        ));
+    }
+
+    if !manifold.points.is_empty() {
+        manifolds.push(manifold);
+    }
 }
 
 #[derive(Copy, Clone, Debug)]

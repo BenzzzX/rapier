@@ -172,7 +172,8 @@ pub use self::contact_manifolds_voxels_shape::{
     VoxelsShapeContactManifoldsWorkspace,
 };
 pub(crate) use self::contact_manifolds_voxels_shape::{
-    CanonicalVoxelShape, VoxelsShapeSubDetector,
+    push_interior_voxel_escape_manifold, update_best_interior_voxel, CanonicalVoxelShape,
+    VoxelsShapeSubDetector,
 };
 pub use self::contact_manifolds_voxels_voxels::{
     contact_manifolds_voxels_voxels, contact_manifolds_voxels_voxels_shapes,

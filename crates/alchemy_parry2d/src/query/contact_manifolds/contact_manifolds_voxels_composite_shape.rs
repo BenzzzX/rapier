@@ -2,13 +2,14 @@ use super::contact_manifold::ManifoldOrder;
 use crate::bounding_volume::{Aabb, BoundingVolume};
 use crate::math::{Pose, Real, Vector};
 use crate::query::details::{
-    CanonicalVoxelShape, VoxelsShapeContactManifoldsWorkspace, VoxelsShapeSubDetector,
+    push_interior_voxel_escape_manifold, update_best_interior_voxel, CanonicalVoxelShape,
+    VoxelsShapeContactManifoldsWorkspace, VoxelsShapeSubDetector,
 };
 use crate::query::{
     ContactManifold, ContactManifoldsWorkspace, PersistentQueryDispatcher, PointQuery,
     TypedWorkspaceData, WorkspaceData,
 };
-use crate::shape::{CompositeShape, Cuboid, Shape, SupportMap, VoxelType, Voxels};
+use crate::shape::{CompositeShape, Cuboid, Shape, SupportMap, VoxelData, VoxelType, Voxels};
 use crate::utils::hashmap::Entry;
 use crate::utils::PoseOpt;
 use alloc::{boxed::Box, vec::Vec};
@@ -84,15 +85,42 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
 
     let aabb1 = voxels1.local_aabb();
     // Include speculative contacts when the two shapes are not yet overlapping.
-    let aabb2_1 = shape2.bvh().root_aabb().transform_by(pos12).loosened(prediction);
+    let tight_aabb2_1 = shape2.bvh().root_aabb().transform_by(pos12);
+    let tight_center2_1 = tight_aabb2_1.center();
+    let tight_half2_1 = tight_aabb2_1.half_extents();
+    let aabb2_1 = tight_aabb2_1.loosened(prediction);
     let domain2_1 = Aabb {
         mins: aabb2_1.mins - radius1 * 10.0,
         maxs: aabb2_1.maxs + radius1 * 10.0,
     };
 
-    if let Some(intersection_aabb1) = aabb1.intersection(&aabb2_1) {
+    let mut best_interior: Option<(VoxelData, Real)> = None;
+    let intersection_aabb1_opt = aabb1.intersection(&aabb2_1);
+
+    if let Some(intersection_aabb1) = intersection_aabb1_opt {
         let mut surface = voxels1.voxels_intersecting_local_aabb(&intersection_aabb1)
-            .filter(|v| !matches!(v.state.voxel_type(), VoxelType::Empty | VoxelType::Interior))
+            .filter(|v| {
+                let vtype = v.state.voxel_type();
+                if vtype == VoxelType::Empty {
+                    return false;
+                }
+                if vtype == VoxelType::Interior {
+                    if !deformable {
+                        let vox_aabb_2 = Aabb::from_half_extents(v.center, radius1).transform_by(&pos12.inverse());
+                        if bvh2.intersect_aabb(&vox_aabb_2).next().is_some() {
+                            update_best_interior_voxel(
+                                &mut best_interior,
+                                v,
+                                tight_center2_1,
+                                tight_half2_1,
+                                radius1,
+                            );
+                        }
+                    }
+                    return false;
+                }
+                true
+            })
             .map(|v| (CanonicalVoxelShape::from_voxel(voxels1, &v), v))
             .peekable();
         let mut centers = ArrayVec::<Vector, 16>::new();
@@ -300,4 +328,36 @@ pub fn contact_manifolds_voxels_composite_shape<ManifoldData, ContactData>(
     workspace
         .sub_detectors
         .retain(|_, detector| detector.timestamp == new_timestamp);
+
+    let has_surface_contact = manifolds.iter().any(|m| !m.points.is_empty());
+    if !has_surface_contact {
+        if let (Some((interior_vox, _)), Some(intersection_aabb1)) =
+            (best_interior, intersection_aabb1_opt)
+        {
+            let composite_aabb1_2 = intersection_aabb1.transform_by(&pos12.inverse());
+            push_interior_voxel_escape_manifold(
+                voxels1,
+                pos12,
+                &interior_vox,
+                flipped,
+                |dir_in_1| {
+                    let mut best_pt: Option<(Vector, Real, u32)> = None;
+                    for leaf_id in bvh2.intersect_aabb(&composite_aabb1_2) {
+                        shape2.map_part_at(leaf_id, &mut |part_pos2, part_shape2, _| {
+                            if let Some(sm2) = part_shape2.as_support_map() {
+                                let part_pose12 = part_pos2.prepend_to(pos12);
+                                let pt = sm2.support_point(&part_pose12, dir_in_1);
+                                let proj = pt.dot(dir_in_1);
+                                if best_pt.is_none_or(|(_, best_proj, _)| proj > best_proj) {
+                                    best_pt = Some((pt, proj, leaf_id));
+                                }
+                            }
+                        });
+                    }
+                    best_pt.map(|(pt, _, leaf_id)| (pt, leaf_id))
+                },
+                manifolds,
+            );
+        }
+    }
 }
