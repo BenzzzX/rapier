@@ -626,6 +626,14 @@ impl RigidBody {
         self.ccd.soft_ccd_prediction
     }
 
+    /// Overrides the minimum thickness used to decide when this rigid-body is
+    /// moving fast enough to activate automatic CCD.
+    pub fn set_ccd_thickness(&mut self, thickness: Real) {
+        if thickness.is_finite() && thickness > 0.0 {
+            self.ccd.ccd_thickness = thickness;
+        }
+    }
+
     /// Allow (or disallow) this body to exceed the angular speed cap.
     ///
     /// By default angular velocity is clamped each substep to ~45°/step to keep CCD reliable;

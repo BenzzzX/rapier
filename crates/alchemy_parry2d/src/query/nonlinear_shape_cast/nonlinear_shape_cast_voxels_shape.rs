@@ -1,7 +1,7 @@
 use crate::bounding_volume::BoundingVolume;
 use crate::math::{IVector, IVectorExt, Real, Vector, VectorExt};
-use crate::query::{NonlinearRigidMotion, QueryDispatcher, ShapeCastHit};
-use crate::shape::{Cuboid, Shape, Voxels};
+use crate::query::{NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, ShapeCastStatus};
+use crate::shape::{AxisMask, Cuboid, Shape, Voxels};
 
 /// Time Of Impact of a voxels shape with any other shape, under a rigid motion (translation + rotation).
 pub fn cast_shapes_nonlinear_voxels_shape<D>(
@@ -58,28 +58,79 @@ where
 
     let mut check_voxels_in_range = |search_domain: [IVector; 2]| {
         for vox in g1.voxels_in_range(search_domain[0], search_domain[1]) {
-            if !vox.state.is_empty() {
-                // PERF: could we check the canonical shape instead, and deduplicate accordingly?
-                let center = g1.voxel_center(vox.grid_coords);
-                let cuboid = Cuboid::new(g1.voxel_size() / 2.0);
-                let vox_motion1 = motion1.prepend_translation(center);
-                if let Some(new_hit) = dispatcher
-                    .cast_shapes_nonlinear(
-                        &vox_motion1,
-                        &cuboid,
-                        &motion2,
-                        g2,
-                        start_time,
-                        end_time,
-                        stop_at_penetration,
-                    )
-                    .ok()
-                    .flatten()
-                {
-                    if new_hit.time_of_impact < smallest_t {
-                        smallest_t = new_hit.time_of_impact;
-                        hit = Some(new_hit);
+            let free_faces = vox.state.free_faces();
+            if vox.state.is_empty() || free_faces.is_empty() {
+                continue;
+            }
+            // PERF: could we check the canonical shape instead, and deduplicate accordingly?
+            let center = g1.voxel_center(vox.grid_coords);
+            let cuboid = Cuboid::new(g1.voxel_size() / 2.0);
+            let vox_motion1 = motion1.prepend_translation(center);
+            if let Some(new_hit) = dispatcher
+                .cast_shapes_nonlinear(
+                    &vox_motion1,
+                    &cuboid,
+                    &motion2,
+                    g2,
+                    start_time,
+                    end_time,
+                    stop_at_penetration,
+                )
+                .ok()
+                .flatten()
+            {
+                if new_hit.status != ShapeCastStatus::PenetratingOrWithinTargetDist {
+                    let n = new_hit.normal1;
+                    let ax = n.x.abs();
+                    let ay = n.y.abs();
+                    #[cfg(feature = "dim2")]
+                    let occluded = if ax >= ay && ax > 0.5 {
+                        !free_faces.contains(if n.x < 0.0 {
+                            AxisMask::X_NEG
+                        } else {
+                            AxisMask::X_POS
+                        })
+                    } else if ay > 0.5 {
+                        !free_faces.contains(if n.y < 0.0 {
+                            AxisMask::Y_NEG
+                        } else {
+                            AxisMask::Y_POS
+                        })
+                    } else {
+                        false
+                    };
+                    #[cfg(feature = "dim3")]
+                    let occluded = {
+                        let az = n.z.abs();
+                        if ax >= ay && ax >= az && ax > 0.5 {
+                            !free_faces.contains(if n.x < 0.0 {
+                                AxisMask::X_NEG
+                            } else {
+                                AxisMask::X_POS
+                            })
+                        } else if ay >= ax && ay >= az && ay > 0.5 {
+                            !free_faces.contains(if n.y < 0.0 {
+                                AxisMask::Y_NEG
+                            } else {
+                                AxisMask::Y_POS
+                            })
+                        } else if az > 0.5 {
+                            !free_faces.contains(if n.z < 0.0 {
+                                AxisMask::Z_NEG
+                            } else {
+                                AxisMask::Z_POS
+                            })
+                        } else {
+                            false
+                        }
+                    };
+                    if occluded {
+                        continue;
                     }
+                }
+                if new_hit.time_of_impact < smallest_t {
+                    smallest_t = new_hit.time_of_impact;
+                    hit = Some(new_hit);
                 }
             }
         }

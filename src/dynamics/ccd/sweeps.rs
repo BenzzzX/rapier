@@ -16,7 +16,7 @@ use parry::query::sweep_toi::{
     Sweep, SweepCompositeFastShape, SweepToiStatus, ToiProxy, sweep_time_of_impact,
     sweep_time_of_impact_composite,
 };
-use parry::query::{NonlinearRigidMotion, QueryDispatcher};
+use parry::query::{NonlinearRigidMotion, QueryDispatcher, ShapeCastStatus};
 use parry::shape::{Shape, TypedShape};
 
 /// Is `rb` a *fixed* CCD target? A parentless collider (`rb == None`) and a
@@ -519,8 +519,36 @@ fn fallback_nonlinear_fraction(
     let fraction = hit.time_of_impact / dt;
     if is_pseudo {
         (fraction <= max_fraction).then_some(fraction)
+    } else if 0.0 < fraction && fraction < max_fraction {
+        if hit.status != ShapeCastStatus::PenetratingOrWithinTargetDist {
+            let n2_world = target_pose.rotation * hit.normal2;
+            let n2_len_sq = n2_world.length_squared();
+            if n2_len_sq > 1e-6 {
+                let n2_unit = n2_world / n2_len_sq.sqrt();
+                let pose1_at_toi = motion1.position_at_time(hit.time_of_impact);
+                let r = pose1_at_toi * hit.witness1 - pose1_at_toi * motion1.local_center;
+                #[cfg(feature = "dim2")]
+                let v_pt =
+                    motion1.linvel + Vector::new(-motion1.angvel * r.y, motion1.angvel * r.x);
+                #[cfg(feature = "dim3")]
+                let v_pt = motion1.linvel + motion1.angvel.cross(r);
+                let v_in = -v_pt.dot(n2_unit);
+                let remaining_normal_pen =
+                    v_in.max(0.0) * (dt - hit.time_of_impact).max(0.0);
+                let target_thickness = match co2.shape.as_typed_shape() {
+                    TypedShape::Voxels(v) => v.voxel_size().min_element(),
+                    _ => co2.shape.ccd_thickness(),
+                };
+                let safe_pen_limit =
+                    0.5 * rb1.ccd.ccd_thickness.min(target_thickness).max(0.0);
+                if remaining_normal_pen <= safe_pen_limit {
+                    return None;
+                }
+            }
+        }
+        Some(fraction)
     } else {
-        (0.0 < fraction && fraction < max_fraction).then_some(fraction)
+        None
     }
 }
 
