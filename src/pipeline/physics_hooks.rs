@@ -1,10 +1,12 @@
 #[cfg(feature = "alloc")]
+use crate::alloc_prelude::Vec;
+#[cfg(feature = "alloc")]
 use crate::dynamics::{RigidBodyHandle, RigidBodySet};
 #[cfg(feature = "alloc")]
 use crate::geometry::SoftPairContacts;
 use crate::geometry::{ColliderHandle, ColliderSet, ContactManifold, SolverContacts, SolverFlags};
 #[cfg(feature = "alloc")]
-use crate::math::{Real, Vector};
+use crate::math::{Pose, Real, Vector};
 #[cfg(feature = "alloc")]
 use na::ComplexField;
 
@@ -43,6 +45,32 @@ pub struct ContactModificationContext<'a> {
     /// The contacts to modify, in the form the pair holds them: a manifold's solver contacts,
     /// or the candidates of two soft surfaces.
     pub contacts: ModifiableContacts<'a>,
+}
+
+/// Context given to [`PhysicsHooks::compute_rigid_contact_manifolds`] to supply custom
+/// narrow-phase contact manifolds for a rigid contact pair instead of the default
+/// shape-vs-shape dispatcher.
+#[cfg(feature = "alloc")]
+pub struct NarrowPhaseContactContext<'a> {
+    /// The set of rigid-bodies.
+    pub bodies: &'a RigidBodySet,
+    /// The set of colliders.
+    pub colliders: &'a ColliderSet,
+    /// The handle of the first collider involved in the potential collision.
+    pub collider1: ColliderHandle,
+    /// The handle of the second collider involved in the potential collision.
+    pub collider2: ColliderHandle,
+    /// The handle of the first body involved in the potential collision.
+    pub rigid_body1: Option<RigidBodyHandle>,
+    /// The handle of the second body involved in the potential collision.
+    pub rigid_body2: Option<RigidBodyHandle>,
+    /// Relative pose of `collider2` in the local frame of `collider1` (`co1.pos.inv_mul(&co2.pos)`).
+    pub pos12: &'a Pose,
+    /// Prediction distance (including contact skin / speculative margin) for this pair.
+    pub prediction_distance: Real,
+    /// Output contact manifolds for the pair. When the hook returns `true`, it is responsible
+    /// for updating or replacing these manifolds (preserving warm-start impulses when appropriate).
+    pub manifolds: &'a mut Vec<ContactManifold>,
 }
 
 /// The contacts a [`ContactModificationContext`] lets the hook modify (see
@@ -330,6 +358,17 @@ pub trait PhysicsHooks: crate::utils::MaybeSync {
     /// manifold; two soft surfaces' contacts arrive as candidates ([`ModifiableContacts::Soft`])
     /// whose direction and distance may be edited, or disabled; self contacts never reach the hook.
     fn modify_solver_contacts(&self, _context: &mut ContactModificationContext) {}
+
+    /// Optionally computes narrow-phase contact manifolds for a rigid contact pair.
+    ///
+    /// Called before Rapier's default `query_dispatcher.contact_manifolds(...)` when at least one
+    /// collider has [`ActiveHooks::MODIFY_SOLVER_CONTACTS`] enabled and neither collider is a
+    /// deformable mesh. Return `true` to indicate that `context.manifolds` has been handled and
+    /// the default shape-vs-shape dispatcher should be skipped; return `false` (the default) to
+    /// run Rapier's standard narrow-phase dispatcher.
+    fn compute_rigid_contact_manifolds(&self, _context: &mut NarrowPhaseContactContext) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "alloc")]

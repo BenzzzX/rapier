@@ -19,7 +19,7 @@ use crate::geometry::{
 use crate::math::{MAX_MANIFOLD_POINTS, Real};
 use crate::pipeline::{
     ActiveHooks, ContactModificationContext, ModifiableContacts, ModifiableManifold,
-    PairFilterContext, PhysicsHooks,
+    NarrowPhaseContactContext, PairFilterContext, PhysicsHooks,
 };
 use parry::query::PersistentQueryDispatcher;
 use parry::utils::PoseOpt;
@@ -178,6 +178,7 @@ pub(super) fn process_pair(
     let rb_handle1 = co1.parent.map(|p| p.handle);
     let rb_handle2 = co2.parent.map(|p| p.handle);
     let mut outcome = OUTCOME_SKIPPED;
+    let mut handled_by_hook = false;
 
     'emit_events: {
         if rb_handle1 == rb_handle2 && co1.parent.is_some() {
@@ -436,14 +437,36 @@ pub(super) fn process_pair(
         }
 
         // Rigid-vs-rigid and soft-vs-rigid collisions.
-        let _ = query_dispatcher.contact_manifolds(
-            &pos12,
-            &*co1.shape,
-            &*co2.shape,
-            effective_prediction_distance,
-            &mut rigid.manifolds,
-            &mut rigid.workspace,
-        );
+        handled_by_hook = if active_hooks.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS)
+            && co1.deformable_mesh_ref.is_none()
+            && co2.deformable_mesh_ref.is_none()
+        {
+            let mut context = NarrowPhaseContactContext {
+                bodies,
+                colliders,
+                collider1,
+                collider2,
+                rigid_body1: rb_handle1,
+                rigid_body2: rb_handle2,
+                pos12: &pos12,
+                prediction_distance: effective_prediction_distance,
+                manifolds: &mut rigid.manifolds,
+            };
+            hooks.compute_rigid_contact_manifolds(&mut context)
+        } else {
+            false
+        };
+
+        if !handled_by_hook {
+            let _ = query_dispatcher.contact_manifolds(
+                &pos12,
+                &*co1.shape,
+                &*co2.shape,
+                effective_prediction_distance,
+                &mut rigid.manifolds,
+                &mut rigid.workspace,
+            );
+        }
 
         if let Some(soft) =
             soft.filter(|_| co1.deformable_mesh_ref.is_some() || co2.deformable_mesh_ref.is_some())
@@ -836,7 +859,9 @@ pub(super) fn process_pair(
     // Composite pairs have unstable manifold ordinals (see `OUTCOME_FULL_COMPOSITE`),
     // so signal a full rebuild. Must be checked before the `FULL_CLEAN` shortcut: a
     // surviving manifold can look "clean" while a dropped sibling leaked its graph slot.
-    if outcome == OUTCOME_FULL && pair.rigid().is_some_and(|r| r.workspace.is_some()) {
+    if outcome == OUTCOME_FULL
+        && (handled_by_hook || pair.rigid().is_some_and(|r| r.workspace.is_some()))
+    {
         return OUTCOME_FULL_COMPOSITE;
     }
     if outcome == OUTCOME_FULL && !membership_changed {
