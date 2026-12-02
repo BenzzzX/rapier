@@ -359,30 +359,71 @@ impl FxContactStep<'_> {
         }
         let settings = registry.quick_impact_settings;
         let mut yield_cap_per_contact = None;
-        if settings.yield_cap_enabled && !pair_contains_small_debris {
-            let mut min_yield_impulse = f32::INFINITY;
-            for mapping in mappings.iter().flatten() {
-                let (destructible_subshape, _) =
-                    contact_context_subshapes(mapping.side, context);
-                if let Some(&f_yield) = registry
-                    .collider_subshape_yield_force
-                    .get(&(collider_key(mapping.destructible_collider), destructible_subshape))
-                {
-                    let h = hardness_for_mapping(*mapping, context, registry);
-                    let scale = settings.contact_force_scale.max(1e-6);
-                    let j_yield = (f_yield * registry.dt.max(1e-4) / (h.max(0.05) * scale)).max(1e-4);
-                    min_yield_impulse = min_yield_impulse.min(j_yield);
+        if settings.yield_cap_enabled
+            && !pair_contains_small_debris
+            && !pair_is_destructible_vs_destructible
+        {
+            const YIELD_CAP_MIN_APPROACH_SPEED: f32 = 4.0;
+            let body1 = context
+                .rigid_body1
+                .and_then(|handle| context.bodies.get(handle));
+            let body2 = context
+                .rigid_body2
+                .and_then(|handle| context.bodies.get(handle));
+            let (destructible_body, other_body) = match primary.side {
+                ContactPairSide::Collider1 => (body1, body2),
+                ContactPairSide::Collider2 => (body2, body1),
+            };
+            let eligible_bodies = if destructible_body.is_some_and(|body| !body.is_dynamic()) {
+                other_body.is_some_and(RigidBody::is_dynamic)
+            } else {
+                destructible_body.is_some_and(RigidBody::is_dynamic)
+                    && registry
+                        .actor_metadata
+                        .get(&primary.destructible)
+                        .is_some_and(|meta| meta.support_nodes > 1)
+            };
+            let max_approach_speed = if eligible_bodies {
+                let rigid = context.rigid().unwrap();
+                let normal = *rigid.normal;
+                rigid.solver_contacts.iter().fold(0.0f32, |acc, contact| {
+                    let point = (contact.anchor1 + contact.anchor2) * 0.5;
+                    let vel1 = body1
+                        .map(|body| body.velocity_at_point(point))
+                        .unwrap_or_default();
+                    let vel2 = body2
+                        .map(|body| body.velocity_at_point(point))
+                        .unwrap_or_default();
+                    acc.max((-(vel2 - vel1).dot(normal)).max(0.0))
+                })
+            } else {
+                0.0
+            };
+            if eligible_bodies && max_approach_speed >= YIELD_CAP_MIN_APPROACH_SPEED {
+                let mut min_yield_impulse = f32::INFINITY;
+                for mapping in mappings.iter().flatten() {
+                    let (destructible_subshape, _) =
+                        contact_context_subshapes(mapping.side, context);
+                    if let Some(&f_yield) = registry
+                        .collider_subshape_yield_force
+                        .get(&(collider_key(mapping.destructible_collider), destructible_subshape))
+                    {
+                        let h = hardness_for_mapping(*mapping, context, registry);
+                        let scale = settings.contact_force_scale.max(1e-6);
+                        let j_yield = (f_yield * registry.dt.max(1e-4) / (h.max(0.05) * scale)).max(1e-4);
+                        min_yield_impulse = min_yield_impulse.min(j_yield);
+                    }
                 }
-            }
-            if min_yield_impulse.is_finite() {
-                let rigid = context.rigid_mut().unwrap();
-                let active_count = rigid.solver_contacts.len().max(1) as f32;
-                let per_contact_cap = (min_yield_impulse / active_count).max(1e-4);
-                yield_cap_per_contact = Some(per_contact_cap);
-                for contact in rigid.solver_contacts.iter() {
-                    let slot = contact.contact_indices()[0] as usize;
-                    if slot < rigid.contact_max_normal_impulses.len() {
-                        rigid.contact_max_normal_impulses[slot] = Some(per_contact_cap);
+                if min_yield_impulse.is_finite() {
+                    let rigid = context.rigid_mut().unwrap();
+                    let active_count = rigid.solver_contacts.len().max(1) as f32;
+                    let per_contact_cap = (min_yield_impulse / active_count).max(1e-4);
+                    yield_cap_per_contact = Some(per_contact_cap);
+                    for contact in rigid.solver_contacts.iter() {
+                        let slot = contact.contact_indices()[0] as usize;
+                        if slot < rigid.contact_max_normal_impulses.len() {
+                            rigid.contact_max_normal_impulses[slot] = Some(per_contact_cap);
+                        }
                     }
                 }
             }

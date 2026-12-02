@@ -4352,6 +4352,131 @@ fn solver_yield_cap_allows_heavy_iron_ball_plow_through_while_light_ball_rebound
 }
 
 #[test]
+fn yield_cap_does_not_let_dynamic_destructibles_or_slow_loads_phase_through() {
+    // 1. Dynamic destructible vs dynamic destructible: must collide and transfer momentum instead of yield-capping.
+    {
+        let mut world = FxRapierWorld2D::new();
+        world.set_gravity(Vector::ZERO);
+        world.integration_parameters_mut().dt = 1.0 / 60.0;
+        world.set_quick_impact_settings(QuickImpactSettings {
+            yield_cap_enabled: true,
+            ..QuickImpactSettings::default()
+        });
+        let make_block = || {
+            let mut input = VoxelAuthoringInput::new(
+                2,
+                4,
+                1.0,
+                vec![true; 8],
+                vec![1; 8],
+                vec![5; 8],
+                (0..8).collect(),
+            );
+            input.default_bond_health = 1.0;
+            input.default_tension_limit = 8.0;
+            input.default_shear_limit = 8.0;
+            author_voxel_asset(input).unwrap()
+        };
+        world.add_destructible(FxFamilyId(1), make_block()).unwrap();
+        world.add_destructible(FxFamilyId(2), make_block()).unwrap();
+        let h1 = world.actor_handles(FxFamilyId(1), FxActorId(0)).unwrap().body;
+        let h2 = world.actor_handles(FxFamilyId(2), FxActorId(0)).unwrap().body;
+        {
+            let b1 = world.rigid_bodies_mut().get_mut(h1).unwrap();
+            b1.set_position(Pose::from_parts(Vector::new(0.0, 0.0), Rotation::IDENTITY), true);
+            b1.set_linvel(Vector::new(20.0, 0.0), true);
+            b1.lock_rotations(true, true);
+        }
+        {
+            let b2 = world.rigid_bodies_mut().get_mut(h2).unwrap();
+            b2.set_position(Pose::from_parts(Vector::new(3.0, 0.0), Rotation::IDENTITY), true);
+            b2.set_linvel(Vector::ZERO, true);
+            b2.lock_rotations(true, true);
+        }
+        for _ in 0..15 {
+            world.step().unwrap();
+        }
+        let b1 = world.rigid_bodies().get(h1).unwrap();
+        let b2 = world.rigid_bodies().get(h2).unwrap();
+        assert!(
+            b1.translation().x < b2.translation().x,
+            "dynamic destructible chunk 1 ({}) phased past chunk 2 ({})",
+            b1.translation().x,
+            b2.translation().x
+        );
+        assert!(
+            b2.linvel().x > 2.0,
+            "dynamic destructible chunk 2 did not receive collision impulse: vx2={}",
+            b2.linvel().x
+        );
+    }
+
+    // 2. Slow heavy load against fixed brittle wall (< YIELD_CAP_MIN_APPROACH_SPEED): must keep position correction.
+    {
+        let mut world = FxRapierWorld2D::new();
+        world.set_gravity(Vector::ZERO);
+        world.integration_parameters_mut().dt = 1.0 / 60.0;
+        world.set_quick_impact_settings(QuickImpactSettings {
+            yield_cap_enabled: true,
+            ..QuickImpactSettings::default()
+        });
+        let mut input = VoxelAuthoringInput::new(
+            2,
+            4,
+            1.0,
+            vec![true; 8],
+            vec![1; 8],
+            vec![5; 8],
+            (0..8).collect(),
+        );
+        input.support_node_hint = Some(vec![
+            Some(0), Some(0),
+            Some(1), Some(1),
+            Some(2), Some(2),
+            Some(3), Some(3),
+        ]);
+        input.default_bond_health = 1.0;
+        input.default_tension_limit = 8.0;
+        input.default_shear_limit = 8.0;
+        let asset = author_voxel_asset(input).unwrap();
+        world.add_destructible(FxFamilyId(1), asset).unwrap();
+        for (id, node, y) in [(1, 0, 0.5), (2, 3, 3.5)] {
+            let mut anchor = static_anchor_desc(id, node);
+            anchor.anchor = Vec2::new(1.0, y);
+            anchor.normal = Vec2::new(0.0, 1.0);
+            anchor.tension_limit = 8.0;
+            anchor.compression_limit = 8.0;
+            anchor.shear_limit = 8.0;
+            world
+                .connect_static_anchor(
+                    FxFamilyId(1),
+                    StaticAnchorConnectionDesc::new(anchor)
+                        .with_body_policy(StaticAnchorBodyPolicy::Fixed),
+                )
+                .unwrap();
+        }
+        let slow_heavy_ball = world.insert_rigid_body(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(-0.5, 2.0))
+                .linvel(Vector::new(1.5, 0.0)),
+        );
+        world.insert_collider_with_parent(
+            ColliderBuilder::ball(0.45).density(40.0).build(),
+            slow_heavy_ball,
+        );
+        for _ in 0..20 {
+            world.step().unwrap();
+        }
+        let ball = world.rigid_bodies().get(slow_heavy_ball).unwrap();
+        assert!(
+            ball.translation().x < 0.0,
+            "slow heavy load below impact threshold phased into fixed wall: x={}",
+            ball.translation().x
+        );
+    }
+}
+
+#[test]
 fn spinning_actor_split_conserves_child_rotation_and_tangential_velocity() {
     let family = FxFamilyId(1);
     let mut world = FxRapierWorld2D::new();
