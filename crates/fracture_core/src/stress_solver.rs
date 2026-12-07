@@ -755,15 +755,19 @@ fn solve_family_system(
             nodes[ni].d_inv = invert_3x3(d);
         }
 
-        // Coarse L2 displacement warmstart on large components (skip for localized transient impacts).
-        if inertial_gamma == 0.0 && comp_nodes.len() > 16 && settings.max_iterations >= 2 {
-            coarse_rbsm_warmstart(comp_nodes, &comp_edges, &mut nodes, &edges);
-        }
-
         if settings.max_iterations == 1 {
             // Single hop horizon pass when max_iterations == 1.
             rbsm_gauss_seidel_sweep(comp_nodes, &mut nodes, &edges, 1.0, false);
+        } else if inertial_gamma == 0.0
+            && comp_nodes.len() <= 40
+            && solve_component_cholesky(comp_nodes, &comp_edges, &mut nodes, &edges, is_grounded)
+        {
+            // Exact dense SPD Cholesky solve eliminates Gauss-Seidel stalling on deep beams/trusses.
         } else {
+            // Coarse L2 displacement warmstart on large components (skip for localized transient impacts).
+            if inertial_gamma == 0.0 && comp_nodes.len() > 16 {
+                coarse_rbsm_warmstart(comp_nodes, &comp_edges, &mut nodes, &edges);
+            }
             let mult = if comp_nodes.len() <= 32 { 32 } else { 12 };
             let max_cap = if comp_nodes.len() <= 32 { 1024 } else { 240 };
             let sweeps = (settings.max_iterations as usize * mult).clamp(16, max_cap);
@@ -1058,6 +1062,136 @@ fn coarse_rbsm_warmstart(
         nodes[ni].u[1] = uc[1] + (r.x as f64) * uc[2];
         nodes[ni].u[2] = uc[2];
     }
+}
+
+fn solve_component_cholesky(
+    comp_nodes: &[usize],
+    comp_edges: &[usize],
+    nodes: &mut [SolverNode],
+    edges: &[SolverEdge],
+    is_grounded: bool,
+) -> bool {
+    let mut node_to_local = vec![usize::MAX; nodes.len()];
+    let mut active_nodes = Vec::new();
+    for &ni in comp_nodes {
+        if !nodes[ni].pinned {
+            node_to_local[ni] = active_nodes.len();
+            active_nodes.push(ni);
+        }
+    }
+    let m = active_nodes.len();
+    if m == 0 || m > 40 {
+        return false;
+    }
+    let dim = m * 3;
+    let reg = if is_grounded { 1e-9 } else { 1e-6 };
+    let mut a = vec![0.0f64; dim * dim];
+    let mut b = vec![0.0f64; dim];
+
+    for (li, &ni) in active_nodes.iter().enumerate() {
+        let base = li * 3;
+        a[base * dim + base] = reg;
+        a[(base + 1) * dim + (base + 1)] = reg;
+        a[(base + 2) * dim + (base + 2)] = reg;
+        b[base] = nodes[ni].force.x as f64;
+        b[base + 1] = nodes[ni].force.y as f64;
+        b[base + 2] = nodes[ni].torque as f64;
+    }
+
+    for &ei in comp_edges {
+        let e = &edges[ei];
+        let la = node_to_local[e.node_a_idx];
+        let lb = e.node_b_idx.map(|ib| node_to_local[ib]).unwrap_or(usize::MAX);
+        if la == usize::MAX && lb == usize::MAX {
+            continue;
+        }
+        let (nx, ny) = (e.normal.x as f64, e.normal.y as f64);
+        let (tx, ty) = (e.tangent.x as f64, e.tangent.y as f64);
+        for fib in &e.fibers {
+            let ja = [
+                [nx, ny, -(fib.r_a.y as f64) * nx + (fib.r_a.x as f64) * ny],
+                [tx, ty, -(fib.r_a.y as f64) * tx + (fib.r_a.x as f64) * ty],
+            ];
+            let jb = [
+                [nx, ny, -(fib.r_b.y as f64) * nx + (fib.r_b.x as f64) * ny],
+                [tx, ty, -(fib.r_b.y as f64) * tx + (fib.r_b.x as f64) * ty],
+            ];
+            if la != usize::MAX {
+                let ra = la * 3;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        a[(ra + r) * dim + (ra + c)] +=
+                            fib.k_n * ja[0][r] * ja[0][c] + fib.k_t * ja[1][r] * ja[1][c];
+                    }
+                }
+            }
+            if lb != usize::MAX {
+                let rb = lb * 3;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        a[(rb + r) * dim + (rb + c)] +=
+                            fib.k_n * jb[0][r] * jb[0][c] + fib.k_t * jb[1][r] * jb[1][c];
+                    }
+                }
+            }
+            if la != usize::MAX && lb != usize::MAX {
+                let ra = la * 3;
+                let rb = lb * 3;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let cross = -(fib.k_n * ja[0][r] * jb[0][c] + fib.k_t * ja[1][r] * jb[1][c]);
+                        a[(ra + r) * dim + (rb + c)] += cross;
+                        a[(rb + c) * dim + (ra + r)] += cross;
+                    }
+                }
+            }
+        }
+    }
+
+    // In-place Cholesky decomposition L L^T = A (stored in lower triangle of `a`).
+    for i in 0..dim {
+        for j in 0..=i {
+            let mut sum = a[i * dim + j];
+            for k in 0..j {
+                sum -= a[i * dim + k] * a[j * dim + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-18 {
+                    return false;
+                }
+                a[i * dim + j] = sum.sqrt();
+            } else {
+                a[i * dim + j] = sum / a[j * dim + j];
+            }
+        }
+    }
+
+    let mut y = vec![0.0f64; dim];
+    for i in 0..dim {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= a[i * dim + k] * y[k];
+        }
+        y[i] = sum / a[i * dim + i];
+    }
+
+    let mut x = vec![0.0f64; dim];
+    for i in (0..dim).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..dim {
+            sum -= a[k * dim + i] * x[k];
+        }
+        x[i] = sum / a[i * dim + i];
+        if !x[i].is_finite() {
+            return false;
+        }
+    }
+
+    for (li, &ni) in active_nodes.iter().enumerate() {
+        let base = li * 3;
+        nodes[ni].u = [x[base], x[base + 1], x[base + 2]];
+    }
+    true
 }
 
 fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {

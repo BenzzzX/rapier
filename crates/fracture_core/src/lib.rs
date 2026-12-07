@@ -922,7 +922,19 @@ impl FxAsset {
                     edges.push(sample.edge);
                 }
                 centroid = centroid * (1.0 / edges.len() as f32);
-                normal = normal.normalized_or_zero();
+                let normal_len = normal.length();
+                let l1_flux = normal.x.abs() + normal.y.abs();
+                let raw_len = edges.len() as f32;
+                let projected_length = if l1_flux + 1e-4 < raw_len && normal_len > 1e-4 {
+                    normal_len * self.voxel_size
+                } else {
+                    raw_len * self.voxel_size
+                };
+                normal = if normal_len > 1e-4 {
+                    normal * (1.0 / normal_len)
+                } else {
+                    Vec2::ZERO
+                };
                 let tangent = normal.perp();
                 let material_pair = (
                     self.node(node_a)
@@ -939,7 +951,7 @@ impl FxAsset {
                     centroid,
                     normal,
                     tangent,
-                    length: edges.len() as f32 * self.voxel_size,
+                    length: projected_length,
                     base_health,
                     tension_limit,
                     compression_limit,

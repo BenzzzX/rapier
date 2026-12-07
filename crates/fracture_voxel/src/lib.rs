@@ -145,11 +145,33 @@ impl VoxelClusterPolicy {
     }
 
     pub fn structural_beam(axis: VoxelClusterAxis, along_extent: u32, cross_extent: u32) -> Self {
+        Self::structural_beam_splintered(axis, along_extent, cross_extent, 0, 0)
+    }
+
+    pub fn structural_beam_splintered(
+        axis: VoxelClusterAxis,
+        along_extent: u32,
+        cross_extent: u32,
+        splinter_amplitude: u32,
+        splinter_seed: u64,
+    ) -> Self {
         Self {
             mode: VoxelClusterMode::StructuralBeam {
                 axis,
                 along_extent,
                 cross_extent,
+                splinter_amplitude,
+                splinter_seed,
+            },
+        }
+    }
+
+    pub fn oriented_fiber(along_extent: u32, splinter_amplitude: u32, splinter_seed: u64) -> Self {
+        Self {
+            mode: VoxelClusterMode::OrientedFiber {
+                along_extent,
+                splinter_amplitude,
+                splinter_seed,
             },
         }
     }
@@ -201,6 +223,15 @@ pub enum VoxelClusterMode {
         axis: VoxelClusterAxis,
         along_extent: u32,
         cross_extent: u32,
+        splinter_amplitude: u32,
+        splinter_seed: u64,
+    },
+    /// Separates wood/fiber members by explicit or ray-inferred local grain angle (H, \, V, /)
+    /// and fractures long members along their rotated fiber axis with jagged wood splinters.
+    OrientedFiber {
+        along_extent: u32,
+        splinter_amplitude: u32,
+        splinter_seed: u64,
     },
     NaturalVoronoi(NaturalVoronoi),
 }
@@ -1068,7 +1099,13 @@ pub fn author_voxel_asset_with_options(
         input.default_tension_limit,
         input.default_shear_limit,
     )?;
-    if !options.material_pair_rules.is_empty() || options.enable_orientation_anisotropy {
+    if !options.material_pair_rules.is_empty()
+        || options.enable_orientation_anisotropy
+        || options
+            .material_cluster_rules
+            .values()
+            .any(|rule| matches!(rule.mode, VoxelClusterMode::OrientedFiber { .. }))
+    {
         apply_material_and_orientation_bond_rules(&mut core, input.orientation.as_deref(), &options);
     }
     let asset = AuthoredVoxelAsset {
@@ -1119,6 +1156,11 @@ enum ClusterBin {
     },
     NaturalVoronoi {
         seed: u32,
+    },
+    OrientedFiber {
+        sector: u8,
+        member: u32,
+        seg: u32,
     },
 }
 
@@ -1728,10 +1770,20 @@ fn build_authoring_support_node_map_with_natural_voronoi_bins(
     } else {
         let author_cluster_keys =
             build_author_cluster_key_map(input, options, natural_voronoi_bins);
-        let components = connected_components_by_key(input.width, input.height, |coord| {
+        let mut components = connected_components_by_key(input.width, input.height, |coord| {
             let idx = index(input.width, coord);
+            let mat = input.fracture_material[idx];
+            if options
+                .material_cluster_rules
+                .get(&mat)
+                .is_some_and(|r| matches!(r.mode, VoxelClusterMode::OrientedFiber { .. }))
+            {
+                return None;
+            }
             author_cluster_keys[idx].map(|key| (key, None))
         });
+        append_oriented_fiber_components(input, options, &mut components);
+        absorb_tiny_splinter_components(input, options, &mut components);
         for (node_idx, component) in components.iter().enumerate() {
             let node = SupportNodeId(node_idx as u32);
             for &coord in &component.voxels {
@@ -2471,7 +2523,27 @@ fn cluster_bin_for_voxel(
             axis,
             along_extent,
             cross_extent,
-        } => elongated_cluster_bin(coord, *axis, 0, *along_extent, *cross_extent),
+            splinter_amplitude,
+            splinter_seed,
+        } => {
+            if *splinter_amplitude == 0 {
+                elongated_cluster_bin(coord, *axis, 0, *along_extent, *cross_extent)
+            } else {
+                splintered_beam_cluster_bin(
+                    coord,
+                    *axis,
+                    *along_extent,
+                    *cross_extent,
+                    match axis {
+                        VoxelClusterAxis::X => input.width,
+                        VoxelClusterAxis::Y => input.height,
+                    },
+                    *splinter_amplitude,
+                    *splinter_seed,
+                )
+            }
+        }
+        VoxelClusterMode::OrientedFiber { .. } => ClusterBin::MaterialComponent,
         VoxelClusterMode::NaturalVoronoi(_) => ClusterBin::NaturalVoronoi {
             seed: natural_voronoi_bins
                 .and_then(|bins| bins[index(input.width, coord)])
@@ -2512,6 +2584,529 @@ fn elongated_cluster_bin(
             y: coord.y / along_extent,
         },
     }
+}
+
+fn splinter_seam_offset(
+    seam_idx: u32,
+    cross_coord: u32,
+    amplitude: u32,
+    seed: u64,
+    along_extent: u32,
+    total_along: u32,
+) -> i64 {
+    let eff_amp = amplitude.min(along_extent / 3);
+    if eff_amp == 0 {
+        return 0;
+    }
+    let seam_pos = seam_idx.saturating_mul(along_extent);
+    if seam_pos <= eff_amp + 2 || seam_pos + eff_amp + 2 >= total_along {
+        return 0;
+    }
+    let stride = 3u32;
+    let seg = cross_coord / stride;
+    let frac = cross_coord % stride;
+    let vertex_val = |v_idx: u32| -> i64 {
+        let h = splitmix64(
+            u64::from(seam_idx).wrapping_mul(0x517C_C1B7_2722_0A95)
+                ^ u64::from(v_idx).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ seed,
+        );
+        let lo = ((eff_amp * 2) / 5).max(1);
+        let span = (eff_amp - lo + 1).max(1);
+        let mag = (lo + (h % u64::from(span)) as u32) as i64;
+        if v_idx % 2 == 0 { mag } else { -mag }
+    };
+    let v0 = vertex_val(seg);
+    let v1 = vertex_val(seg + 1);
+    let num = v0 * i64::from(stride - frac) + v1 * i64::from(frac);
+    let half = i64::from(stride) / 2;
+    if num >= 0 {
+        (num + half) / i64::from(stride)
+    } else {
+        (num - half) / i64::from(stride)
+    }
+}
+
+fn splintered_beam_cluster_bin(
+    coord: GridCoord,
+    axis: VoxelClusterAxis,
+    along_extent: u32,
+    cross_extent: u32,
+    total_along: u32,
+    splinter_amplitude: u32,
+    splinter_seed: u64,
+) -> ClusterBin {
+    let along = along_extent.max(1);
+    let cross = cross_extent.max(1);
+    let (a, c) = match axis {
+        VoxelClusterAxis::X => (coord.x, coord.y),
+        VoxelClusterAxis::Y => (coord.y, coord.x),
+    };
+    let base = a / along;
+    let a_i = i64::from(a);
+    let along_i = i64::from(along);
+    let bin_a = if base > 0
+        && a_i
+            < i64::from(base) * along_i
+                + splinter_seam_offset(base, c, splinter_amplitude, splinter_seed, along, total_along)
+    {
+        base - 1
+    } else if (base + 1).saturating_mul(along) < total_along
+        && a_i
+            >= i64::from(base + 1) * along_i
+                + splinter_seam_offset(
+                    base + 1,
+                    c,
+                    splinter_amplitude,
+                    splinter_seed,
+                    along,
+                    total_along,
+                )
+    {
+        base + 1
+    } else {
+        base
+    };
+    match axis {
+        VoxelClusterAxis::X => ClusterBin::Tile {
+            axis,
+            direction: 0,
+            x: bin_a,
+            y: c / cross,
+        },
+        VoxelClusterAxis::Y => ClusterBin::Tile {
+            axis,
+            direction: 0,
+            x: c / cross,
+            y: bin_a,
+        },
+    }
+}
+
+fn absorb_tiny_splinter_components(
+    input: &VoxelAuthoringInput,
+    options: &VoxelAuthoringOptions,
+    components: &mut Vec<KeyedComponent<AuthorClusterKey>>,
+) {
+    let has_splinter = options.material_cluster_rules.values().any(|rule| {
+        matches!(
+            rule.mode,
+            VoxelClusterMode::StructuralBeam {
+                splinter_amplitude,
+                ..
+            } if splinter_amplitude > 0
+        ) || matches!(rule.mode, VoxelClusterMode::OrientedFiber { .. })
+    });
+    if !has_splinter || components.len() <= 1 {
+        return;
+    }
+    let min_voxels_for = |mat: u16| -> Option<usize> {
+        let rule = options.material_cluster_rules.get(&mat)?;
+        match rule.mode {
+            VoxelClusterMode::StructuralBeam {
+                along_extent,
+                splinter_amplitude,
+                ..
+            } if splinter_amplitude > 0 => Some((along_extent as usize * 2).max(24)),
+            VoxelClusterMode::OrientedFiber { along_extent, .. } => {
+                Some((along_extent as usize).min(36).max(24))
+            }
+            _ => None,
+        }
+    };
+
+    let mut voxel_to_comp = vec![None; cell_count(input.width, input.height)];
+    for (cid, comp) in components.iter().enumerate() {
+        for &coord in &comp.voxels {
+            voxel_to_comp[index(input.width, coord)] = Some(cid);
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for cid in 0..components.len() {
+            if components[cid].voxels.is_empty() {
+                continue;
+            }
+            let mat = components[cid].key.material;
+            let Some(min_voxels) = min_voxels_for(mat) else {
+                continue;
+            };
+            if components[cid].voxels.len() >= min_voxels {
+                continue;
+            }
+            let mut adj_counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for &coord in &components[cid].voxels {
+                for next in four_neighbors(input.width, input.height, coord) {
+                    let Some(nb_cid) = voxel_to_comp[index(input.width, next)] else {
+                        continue;
+                    };
+                    if nb_cid != cid
+                        && !components[nb_cid].voxels.is_empty()
+                        && components[nb_cid].key.material == mat
+                    {
+                        *adj_counts.entry(nb_cid).or_insert(0) += 1;
+                    }
+                }
+            }
+            let best_target = adj_counts
+                .into_iter()
+                .max_by_key(|&(nb_cid, face_count)| {
+                    (face_count, components[nb_cid].voxels.len(), Reverse(nb_cid))
+                })
+                .map(|(nb_cid, _)| nb_cid);
+            if let Some(target_cid) = best_target {
+                let moved = std::mem::take(&mut components[cid].voxels);
+                for &coord in &moved {
+                    voxel_to_comp[index(input.width, coord)] = Some(target_cid);
+                }
+                components[target_cid].voxels.extend(moved);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    components.retain(|c| !c.voxels.is_empty());
+    for c in components.iter_mut() {
+        c.voxels.sort_unstable();
+    }
+    components.sort_by_key(|c| c.voxels.first().copied());
+}
+
+fn oriented_sector_project(sector: u8, coord: GridCoord) -> (i64, i64) {
+    let x = i64::from(coord.x);
+    let y = i64::from(coord.y);
+    match sector & 3 {
+        0 => (x, y),
+        1 => ((x + y) * 707 / 1000, (y - x) * 707 / 1000),
+        2 => (y, x),
+        _ => ((y - x) * 707 / 1000, (x + y) * 707 / 1000),
+    }
+}
+
+fn non_uniform_wood_cuts(
+    u_span: u32,
+    along_extent: u32,
+    seed: u64,
+    phase_shift_permille: u32,
+) -> Vec<i64> {
+    let mut cuts = Vec::new();
+    let along_i = i64::from(along_extent.max(12));
+    let end_margin = (along_i / 3).max(12);
+    let limit = i64::from(u_span) - end_margin;
+    let mut u = (along_i * i64::from(450 + phase_shift_permille)) / 1000;
+    let mut idx = 0u64;
+    while u < limit {
+        cuts.push(u);
+        let h = splitmix64(seed ^ idx.wrapping_mul(0x517C_C1B7_2722_0A95));
+        let frac_permille = 600i64 + (h % 951) as i64;
+        let step = ((along_i * frac_permille + 500) / 1000).max(20);
+        u += step;
+        idx += 1;
+    }
+    cuts
+}
+
+fn beveled_splinter_seam_offset(
+    cut_idx: usize,
+    cross_coord: i64,
+    cross_mid: i64,
+    eff_amp: u32,
+    seed: u64,
+) -> i64 {
+    let h0 = splitmix64(seed ^ (cut_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+    let slope_sign = if (h0 & 1) == 0 { 1i64 } else { -1i64 };
+    let slope_num = 40i64 + ((h0 >> 1) % 60) as i64;
+    let bevel = slope_sign * ((cross_coord - cross_mid) * slope_num) / 100;
+    let amp_i = eff_amp.max(1) as i64;
+    let stride = 2i64;
+    let seg = cross_coord.div_euclid(stride);
+    let frac = cross_coord.rem_euclid(stride);
+    let vtx = |vi: i64| -> i64 {
+        let hv = splitmix64(
+            (cut_idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+                ^ (vi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ seed,
+        );
+        let mag = 1i64 + (hv % amp_i as u64) as i64;
+        if ((hv >> 17) & 1) == 0 { mag } else { -mag }
+    };
+    let spike = (vtx(seg) * (stride - frac) + vtx(seg + 1) * frac) / stride;
+    let clamp_lim = eff_amp as i64 + 6;
+    (bevel + spike).clamp(-clamp_lim, clamp_lim)
+}
+
+fn append_oriented_fiber_components(
+    input: &VoxelAuthoringInput,
+    options: &VoxelAuthoringOptions,
+    components: &mut Vec<KeyedComponent<AuthorClusterKey>>,
+) {
+    let mut oriented_mats: BTreeMap<u16, (u32, u32, u64)> = BTreeMap::new();
+    for (&mat, rule) in &options.material_cluster_rules {
+        if let VoxelClusterMode::OrientedFiber {
+            along_extent,
+            splinter_amplitude,
+            splinter_seed,
+        } = rule.mode
+        {
+            oriented_mats.insert(mat, (along_extent.max(1), splinter_amplitude, splinter_seed));
+        }
+    }
+    if oriented_mats.is_empty() {
+        return;
+    }
+
+    let w = input.width as usize;
+    let h = input.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let dirs: [(f32, f32); 16] = std::array::from_fn(|i| {
+        let a = (i as f32) * std::f32::consts::PI / 16.0;
+        (a.cos(), a.sin())
+    });
+
+    for (mat, (along_extent, splinter_amplitude, splinter_seed)) in oriented_mats {
+        let total = cell_count(input.width, input.height);
+        let mut raw_sector = vec![-1i8; total];
+        let mut is_explicit = vec![false; total];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if !input.occupancy[idx] || input.fracture_material[idx] != mat {
+                    continue;
+                }
+                if let Some(o) = input.orientation.as_ref().and_then(|map| map.get(idx).copied()) {
+                    if o > 0 {
+                        // Layer 2 explicit orientation: encoded in 1..=32768 over [0, pi)
+                        let dir16 = (((u32::from(o - 1) * 16 + 16384) / 32768) % 16) as u32;
+                        raw_sector[idx] = (((dir16 + 2) / 4) % 4) as i8;
+                        is_explicit[idx] = true;
+                        continue;
+                    }
+                }
+                // Layer 1 automatic ray-span geometry inference over 16 directions
+                let mut best_score = -1.0f32;
+                let mut best_i = 0u32;
+                let r_max = 16i32;
+                for (i, &(dx, dy)) in dirs.iter().enumerate() {
+                    let mut fwd = 0i32;
+                    for s in 1..=r_max {
+                        let nx = (x as f32 + dx * s as f32).round() as i32;
+                        let ny = (y as f32 + dy * s as f32).round() as i32;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let nidx = (ny as usize) * w + (nx as usize);
+                            if input.occupancy[nidx] && input.fracture_material[nidx] == mat {
+                                fwd += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let mut bwd = 0i32;
+                    for s in 1..=r_max {
+                        let nx = (x as f32 - dx * s as f32).round() as i32;
+                        let ny = (y as f32 - dy * s as f32).round() as i32;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let nidx = (ny as usize) * w + (nx as usize);
+                            if input.occupancy[nidx] && input.fracture_material[nidx] == mat {
+                                bwd += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let score = (fwd + bwd) as f32 + 0.35 * (fwd.min(bwd) as f32);
+                    if score > best_score {
+                        best_score = score;
+                        best_i = i as u32;
+                    }
+                }
+                raw_sector[idx] = (((best_i + 2) / 4) % 4) as i8;
+            }
+        }
+
+        // 1 pass of 3x3 majority smoothing on auto-inferred pixels only (explicit metadata preserved verbatim)
+        let mut smoothed = raw_sector.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if raw_sector[idx] < 0 || is_explicit[idx] {
+                    continue;
+                }
+                let mut counts = [0u32; 4];
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                            let s = raw_sector[(ny as usize) * w + (nx as usize)];
+                            if (0..4).contains(&s) {
+                                counts[s as usize] += 1;
+                            }
+                        }
+                    }
+                }
+                let mut best_s = raw_sector[idx] as usize;
+                let mut best_c = counts[best_s];
+                for s in 0..4 {
+                    if counts[s] > best_c {
+                        best_c = counts[s];
+                        best_s = s;
+                    }
+                }
+                smoothed[idx] = best_s as i8;
+            }
+        }
+
+        let eff_amp = splinter_amplitude
+            .min((along_extent / 3).max(1))
+            .max(u32::from(splinter_amplitude > 0));
+        let seed_mat = splinter_seed ^ u64::from(mat).wrapping_mul(0x517C_C1B7_2722_0A95);
+        for sector_u8 in 0..4u8 {
+            let sector_i8 = sector_u8 as i8;
+            let member_comps = connected_components_by_key(input.width, input.height, |coord| {
+                let idx = index(input.width, coord);
+                (smoothed[idx] == sector_i8).then_some((sector_u8, None))
+            });
+            for (member_idx, member) in member_comps.into_iter().enumerate() {
+                if member.voxels.is_empty() {
+                    continue;
+                }
+                let mut u_min = i64::MAX;
+                let mut u_max = i64::MIN;
+                let mut u_vbounds: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+                let mut uvs = Vec::with_capacity(member.voxels.len());
+                for &coord in &member.voxels {
+                    let (u, v) = oriented_sector_project(sector_u8, coord);
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    u_vbounds
+                        .entry(u)
+                        .and_modify(|(lo, hi)| {
+                            *lo = (*lo).min(v);
+                            *hi = (*hi).max(v);
+                        })
+                        .or_insert((v, v));
+                    uvs.push((coord, u, v));
+                }
+                let u_span = (u_max - u_min + 1).max(1) as u32;
+                let mut thicks: Vec<i64> =
+                    u_vbounds.values().map(|(lo, hi)| hi - lo + 1).collect();
+                thicks.sort_unstable();
+                let med_thick = thicks.get(thicks.len() / 2).copied().unwrap_or(1);
+                let do_delam = med_thick >= 10 && u_span >= along_extent.max(48);
+
+                if !do_delam && u_span <= along_extent.saturating_add(eff_amp).saturating_add(4) {
+                    components.push(KeyedComponent {
+                        key: AuthorClusterKey {
+                            material: mat,
+                            bin: ClusterBin::OrientedFiber {
+                                sector: sector_u8,
+                                member: member_idx as u32,
+                                seg: 0,
+                            },
+                        },
+                        voxels: member.voxels,
+                    });
+                    continue;
+                }
+
+                let mut voxel_seg: BTreeMap<usize, u32> = BTreeMap::new();
+                let seed_member =
+                    seed_mat ^ (u64::from(sector_u8) << 40) ^ (member_idx as u64).wrapping_mul(0x9E37_79B9);
+                let (cuts_l0, cuts_l1) = if do_delam {
+                    (
+                        non_uniform_wood_cuts(u_span, along_extent, seed_member ^ 0xA5A5, 0),
+                        non_uniform_wood_cuts(u_span, along_extent, seed_member ^ 0x5A5A, 480),
+                    )
+                } else {
+                    let single =
+                        non_uniform_wood_cuts(u_span, along_extent, seed_member ^ 0xA5A5, 200);
+                    (single.clone(), single)
+                };
+                for &(coord, u, v) in &uvs {
+                    let lu = u - u_min;
+                    let (v_lo, v_hi) = u_vbounds[&u];
+                    let v_center = (v_lo + v_hi) / 2;
+                    let (layer, v_mid) = if do_delam {
+                        let wseg = (lu.max(0) / 14) as u64;
+                        let hw = splitmix64(seed_member ^ wseg.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let wander = (hw % 3) as i64 - 1;
+                        let v_split = v_center + wander;
+                        if v <= v_split {
+                            (0u32, (v_lo + v_split) / 2)
+                        } else {
+                            (1u32, (v_split + v_hi) / 2)
+                        }
+                    } else {
+                        (0u32, v_center)
+                    };
+                    let cuts = if layer == 0 { &cuts_l0 } else { &cuts_l1 };
+                    let cut_seed = seed_member ^ (u64::from(layer).wrapping_mul(0x1337));
+                    let mut sub_seg = 0u32;
+                    for (ci, &cp) in cuts.iter().enumerate() {
+                        let off = if eff_amp > 0 {
+                            beveled_splinter_seam_offset(ci + 1, v, v_mid, eff_amp, cut_seed)
+                        } else {
+                            0
+                        };
+                        if lu >= cp + off {
+                            sub_seg = (ci + 1) as u32;
+                        } else {
+                            break;
+                        }
+                    }
+                    let packed_seg = (layer << 16) | (sub_seg & 0xFFFF);
+                    voxel_seg.insert(index(input.width, coord), packed_seg);
+                }
+
+                // Split each segmented bin into 4-connected components restricted to this member's voxels.
+                let mut local_seen = vec![false; total];
+                let mut local_comps = Vec::new();
+                for &start in &member.voxels {
+                    let s_idx = index(input.width, start);
+                    if local_seen[s_idx] {
+                        continue;
+                    }
+                    let Some(&target_seg) = voxel_seg.get(&s_idx) else {
+                        continue;
+                    };
+                    local_seen[s_idx] = true;
+                    let mut q = VecDeque::from([start]);
+                    let mut c_voxels = Vec::new();
+                    while let Some(here) = q.pop_front() {
+                        c_voxels.push(here);
+                        for next in four_neighbors(input.width, input.height, here) {
+                            let n_idx = index(input.width, next);
+                            if !local_seen[n_idx] && voxel_seg.get(&n_idx).copied() == Some(target_seg) {
+                                local_seen[n_idx] = true;
+                                q.push_back(next);
+                            }
+                        }
+                    }
+                    c_voxels.sort_unstable();
+                    local_comps.push(KeyedComponent {
+                        key: AuthorClusterKey {
+                            material: mat,
+                            bin: ClusterBin::OrientedFiber {
+                                sector: sector_u8,
+                                member: member_idx as u32,
+                                seg: target_seg,
+                            },
+                        },
+                        voxels: c_voxels,
+                    });
+                }
+                components.extend(local_comps);
+            }
+        }
+    }
+    components.sort_by_key(|c| c.voxels.first().copied());
 }
 
 fn orientation_direction_bucket(angle: u16) -> u8 {
@@ -2839,25 +3434,54 @@ fn apply_material_and_orientation_bond_rules(
     let mut node_info: BTreeMap<SupportNodeId, (u16, Vec2)> = BTreeMap::new();
     let w = core.occupancy().width();
     for node in core.support_nodes() {
-        let axis = orientations
-            .and_then(|map| {
-                let mut sum_x = 0.0f32;
-                let mut sum_y = 0.0f32;
-                for coord in &node.voxels {
-                    let ang = (map[coord.y as usize * w as usize + coord.x as usize] as f32
-                        / u16::MAX as f32)
-                        * std::f32::consts::TAU;
-                    // Double-angle orientation vector for +/-pi equivalence
-                    sum_x += (2.0f32 * ang).cos();
-                    sum_y += (2.0f32 * ang).sin();
+        let explicit_axis = orientations.and_then(|map| {
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut count = 0u32;
+            for coord in &node.voxels {
+                let raw = map[coord.y as usize * w as usize + coord.x as usize];
+                if raw == 0 {
+                    continue;
                 }
-                let mag = (sum_x * sum_x + sum_y * sum_y).sqrt();
-                (mag > 1e-4).then(|| {
-                    let half = 0.5 * sum_y.atan2(sum_x);
-                    Vec2::new(half.cos(), half.sin())
-                })
+                let ang = (raw as f32 / u16::MAX as f32) * std::f32::consts::TAU;
+                // Double-angle orientation vector for +/-pi equivalence
+                sum_x += (2.0f32 * ang).cos();
+                sum_y += (2.0f32 * ang).sin();
+                count += 1;
+            }
+            let mag = (sum_x * sum_x + sum_y * sum_y).sqrt();
+            (count > 0 && mag > 1e-4).then(|| {
+                let half = 0.5 * sum_y.atan2(sum_x);
+                Vec2::new(half.cos(), half.sin())
             })
-            .unwrap_or(Vec2::new(1.0, 0.0));
+        });
+        let axis = explicit_axis.unwrap_or_else(|| {
+            if node.voxels.is_empty() {
+                return Vec2::new(1.0, 0.0);
+            }
+            let n = node.voxels.len() as f32;
+            let (mut mx, mut my) = (0.0f32, 0.0f32);
+            for c in &node.voxels {
+                mx += c.x as f32;
+                my += c.y as f32;
+            }
+            mx /= n;
+            my /= n;
+            let (mut cxx, mut cxy, mut cyy) = (0.0f32, 0.0f32, 0.0f32);
+            for c in &node.voxels {
+                let dx = c.x as f32 - mx;
+                let dy = c.y as f32 - my;
+                cxx += dx * dx;
+                cxy += dx * dy;
+                cyy += dy * dy;
+            }
+            if (cxx - cyy).abs() <= 1e-3 && cxy.abs() <= 1e-3 {
+                Vec2::new(1.0, 0.0)
+            } else {
+                let ang = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
+                Vec2::new(ang.cos(), ang.sin())
+            }
+        });
         node_info.insert(node.id, (node.material_id, axis));
     }
 
@@ -2874,13 +3498,41 @@ fn apply_material_and_orientation_bond_rules(
                 c *= rule.compression_scale_permille as f32 * 0.001;
                 s *= rule.shear_scale_permille as f32 * 0.001;
             }
-            if options.enable_orientation_anisotropy {
-                let avg_axis = (aa + ab).normalized_or_zero();
-                let alignment = if avg_axis != Vec2::ZERO {
-                    avg_axis.dot(bond.normal).abs().clamp(0.0, 1.0)
+            let oriented_seed = match (
+                options.material_cluster_rules.get(&ma),
+                options.material_cluster_rules.get(&mb),
+            ) {
+                (Some(ra), Some(rb)) => match (&ra.mode, &rb.mode) {
+                    (
+                        VoxelClusterMode::OrientedFiber { splinter_seed, .. },
+                        VoxelClusterMode::OrientedFiber { .. },
+                    ) => Some(*splinter_seed),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let ab_aligned = if aa.dot(ab) < 0.0 { Vec2::new(-ab.x, -ab.y) } else { ab };
+            let avg_axis = (aa + ab_aligned).normalized_or_zero();
+            let alignment = if avg_axis != Vec2::ZERO {
+                avg_axis.dot(bond.normal).abs().clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if let Some(seed) = oriented_seed {
+                let same_grain = aa.dot(ab).abs() > 0.85;
+                let hvar = splitmix64(
+                    seed ^ u64::from(bond.id.0).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                );
+                let knot_var = 0.80 + (hvar % 451) as f32 * 0.001;
+                // Along-grain delamination (bond normal perpendicular to fiber axis) cleaves easily.
+                let grain_mult = if same_grain && alignment < 0.35 {
+                    0.45
                 } else {
                     1.0
                 };
+                t *= knot_var * grain_mult;
+                s *= knot_var * grain_mult;
+            } else if options.enable_orientation_anisotropy {
                 // Strong along fiber grain (alignment -> 1), cleaves easily across fiber planes (alignment -> 0)
                 let aniso_t = 0.65 + 0.55 * alignment;
                 let aniso_s = 0.75 + 0.25 * alignment;
@@ -3293,10 +3945,20 @@ mod tests {
         let mut support_node_map = vec![None; cell_count(input.width, input.height)];
         let author_cluster_keys =
             build_author_cluster_key_map_serial(input, options, natural_voronoi_bins);
-        let components = connected_components_by_key(input.width, input.height, |coord| {
+        let mut components = connected_components_by_key(input.width, input.height, |coord| {
             let idx = index(input.width, coord);
+            let mat = input.fracture_material[idx];
+            if options
+                .material_cluster_rules
+                .get(&mat)
+                .is_some_and(|r| matches!(r.mode, VoxelClusterMode::OrientedFiber { .. }))
+            {
+                return None;
+            }
             author_cluster_keys[idx].map(|key| (key, None))
         });
+        append_oriented_fiber_components(input, options, &mut components);
+        absorb_tiny_splinter_components(input, options, &mut components);
         for (node_idx, component) in components.iter().enumerate() {
             let node = SupportNodeId(node_idx as u32);
             for &coord in &component.voxels {
@@ -4817,6 +5479,226 @@ mod tests {
         let snap_bytes = asset.to_snapshot_bytes().unwrap();
         let restored = AuthoredVoxelAsset::from_snapshot_bytes(&snap_bytes).unwrap();
         assert_eq!(restored.core(), asset.core());
+    }
+
+    #[test]
+    fn structural_beam_splintered_creates_jagged_interlocking_seams_with_projected_bond_length() {
+        let width = 48u32;
+        let height = 16u32;
+        let row = "#".repeat(width as usize);
+        let rows: Vec<&str> = (0..height).map(|_| row.as_str()).collect();
+        let input = input_from_rows(&rows, &vec![601u16; (width * height) as usize]);
+        let options = VoxelAuthoringOptions::default().with_material_rule(
+            601,
+            VoxelClusterPolicy::structural_beam_splintered(VoxelClusterAxis::X, 24, 16, 4, 0x1234_5678),
+        );
+
+        let asset = author_voxel_asset_with_options(input.clone(), options.clone()).unwrap();
+        asset.validate_exact_cover().unwrap();
+        assert_eq!(asset.core().support_nodes().len(), 2);
+        assert_eq!(asset.core().internal_bonds().len(), 1);
+
+        let left = &asset.core().support_nodes()[0];
+        let right = &asset.core().support_nodes()[1];
+        let left_seam_xs: BTreeSet<u32> = left
+            .voxels
+            .iter()
+            .filter(|c| c.x + 1 < width && asset.core().node_at(GridCoord::new(c.x + 1, c.y)) == Some(right.id))
+            .map(|c| c.x)
+            .collect();
+        assert!(
+            left_seam_xs.len() >= 3,
+            "splintered wood beam seam must vary across multiple x columns (got {:?})",
+            left_seam_xs
+        );
+
+        let bond = &asset.core().internal_bonds()[0];
+        assert!(
+            (bond.length - height as f32).abs() <= 2.5
+                && bond.length * 1.5 < bond.interface_edges.len() as f32,
+            "projected bond length ({}) must match net height ({}) rather than inflated interface edges ({})",
+            bond.length,
+            height,
+            bond.interface_edges.len()
+        );
+        assert!(bond.interface_edges.len() > height as usize);
+
+        #[cfg(feature = "parallel")]
+        {
+            let serial = author_voxel_asset_with_serial_natural_voronoi(input, options).unwrap();
+            assert_eq!(asset.core().support_nodes(), serial.core().support_nodes());
+            assert_eq!(asset.core().internal_bonds(), serial.core().internal_bonds());
+        }
+    }
+
+    #[test]
+    fn oriented_fiber_separates_truss_members_by_explicit_and_inferred_orientation() {
+        // Miniature H-chord + V-post + \ diagonal truss (all material 601).
+        let width = 80u32;
+        let height = 28u32;
+        let mut occ = vec![false; (width * height) as usize];
+        let mut mats = vec![0u16; (width * height) as usize];
+        let mut set_px = |x: u32, y: u32| {
+            if x < width && y < height {
+                let idx = (y * width + x) as usize;
+                occ[idx] = true;
+                mats[idx] = 601;
+            }
+        };
+        // Top & bottom horizontal chords
+        for x in 0..width {
+            for y in 0..5 {
+                set_px(x, y);
+            }
+            for y in 23..28 {
+                set_px(x, y);
+            }
+        }
+        // Center vertical post
+        for y in 5..23 {
+            for x in 38..42 {
+                set_px(x, y);
+            }
+        }
+        // Diagonal brace on left
+        for t in 0..18u32 {
+            for dx in 0..4u32 {
+                set_px(12 + t + dx, 5 + t);
+            }
+        }
+
+        let input_auto = VoxelAuthoringInput::new(
+            width,
+            height,
+            1.0,
+            occ.clone(),
+            mats.clone(),
+            mats.clone(),
+            (0..(width * height)).collect(),
+        );
+        let options = VoxelAuthoringOptions::default().with_material_rule(
+            601,
+            VoxelClusterPolicy::oriented_fiber(24, 4, 0xCAFE_BABE),
+        );
+        let asset_auto = author_voxel_asset_with_options(input_auto.clone(), options.clone()).unwrap();
+        asset_auto.validate_exact_cover().unwrap();
+
+        let top_left = asset_auto.core().node_at(GridCoord::new(5, 2));
+        let top_right = asset_auto.core().node_at(GridCoord::new(70, 2));
+        let bot_mid = asset_auto.core().node_at(GridCoord::new(40, 25));
+        let post_mid = asset_auto.core().node_at(GridCoord::new(40, 14));
+        let diag_mid = asset_auto.core().node_at(GridCoord::new(22, 14));
+        assert_ne!(top_left, top_right, "long horizontal chord must split into splintered segments");
+        assert_ne!(top_left, post_mid, "vertical post must separate from horizontal chord");
+        assert_ne!(post_mid, bot_mid, "vertical post must separate from bottom chord");
+        assert_ne!(diag_mid, top_left, "diagonal brace must separate from chords");
+        assert_ne!(diag_mid, post_mid, "diagonal brace must separate from vertical post");
+
+        // Explicit orientation override: mark center post as 90 deg (16385) and chords as 0 deg (1)
+        let mut explicit_ori = vec![0u16; (width * height) as usize];
+        for y in 5..23 {
+            for x in 38..42 {
+                explicit_ori[(y * width + x) as usize] = 16385;
+            }
+        }
+        for x in 0..width {
+            for y in 0..5 {
+                explicit_ori[(y * width + x) as usize] = 1;
+            }
+        }
+        let mut input_exp = input_auto.clone();
+        input_exp.orientation = Some(explicit_ori);
+        let asset_exp = author_voxel_asset_with_options(input_exp.clone(), options.clone()).unwrap();
+        asset_exp.validate_exact_cover().unwrap();
+        assert_ne!(
+            asset_exp.core().node_at(GridCoord::new(40, 2)),
+            asset_exp.core().node_at(GridCoord::new(40, 14))
+        );
+
+        #[cfg(feature = "parallel")]
+        {
+            let serial = author_voxel_asset_with_serial_natural_voronoi(input_auto, options).unwrap();
+            assert_eq!(asset_auto.core().support_nodes(), serial.core().support_nodes());
+            assert_eq!(asset_auto.core().internal_bonds(), serial.core().internal_bonds());
+        }
+    }
+
+    #[test]
+    fn oriented_fiber_delaminates_thick_beam_into_staggered_nonuniform_slats() {
+        let width = 200u32;
+        let height = 14u32;
+        let cell_total = (width * height) as usize;
+        let input = VoxelAuthoringInput::new(
+            width,
+            height,
+            1.0,
+            vec![true; cell_total],
+            vec![601; cell_total],
+            vec![601; cell_total],
+            (0..cell_total as u32).collect(),
+        );
+        let options = VoxelAuthoringOptions::default().with_material_rule(
+            601,
+            VoxelClusterPolicy::oriented_fiber(55, 7, 0x1234_5678_9ABC_DEF0),
+        );
+        let asset = author_voxel_asset_with_options(input, options).unwrap();
+        asset.validate_exact_cover().unwrap();
+
+        let nodes = asset.core().support_nodes();
+        assert!(
+            nodes.len() >= 6,
+            "thick 200x14 wood beam must split into staggered upper/lower slats, got {}",
+            nodes.len()
+        );
+        let top_nodes: BTreeSet<SupportNodeId> = (10..190u32)
+            .step_by(12)
+            .filter_map(|x| asset.core().node_at(GridCoord::new(x, 2)))
+            .collect();
+        let bot_nodes: BTreeSet<SupportNodeId> = (10..190u32)
+            .step_by(12)
+            .filter_map(|x| asset.core().node_at(GridCoord::new(x, 11)))
+            .collect();
+        assert!(top_nodes.len() >= 3 && bot_nodes.len() >= 3);
+        assert!(
+            top_nodes.is_disjoint(&bot_nodes),
+            "upper and lower slats must delaminate cleanly: top={:?} bot={:?}",
+            top_nodes,
+            bot_nodes
+        );
+
+        let mut x_spans: BTreeSet<u32> = BTreeSet::new();
+        for n in nodes {
+            let min_x = n.voxels.iter().map(|c| c.x).min().unwrap();
+            let max_x = n.voxels.iter().map(|c| c.x).max().unwrap();
+            x_spans.insert(max_x - min_x + 1);
+        }
+        assert!(
+            x_spans.len() >= 3,
+            "non-uniform cuts + beveled splinters should yield varied segment lengths: {:?}",
+            x_spans
+        );
+
+        let delam_t: Vec<f32> = asset
+            .core()
+            .internal_bonds()
+            .iter()
+            .filter(|b| b.normal.y.abs() > 0.7)
+            .map(|b| b.tension_limit)
+            .collect();
+        let cross_t: Vec<f32> = asset
+            .core()
+            .internal_bonds()
+            .iter()
+            .filter(|b| b.normal.x.abs() > 0.7)
+            .map(|b| b.tension_limit)
+            .collect();
+        assert!(!delam_t.is_empty() && !cross_t.is_empty());
+        let avg_delam = delam_t.iter().sum::<f32>() / delam_t.len() as f32;
+        let avg_cross = cross_t.iter().sum::<f32>() / cross_t.len() as f32;
+        assert!(
+            avg_delam < avg_cross * 0.75,
+            "longitudinal delamination bonds ({avg_delam}) must be significantly weaker than cross-grain bonds ({avg_cross})"
+        );
     }
 
     #[allow(dead_code)]
